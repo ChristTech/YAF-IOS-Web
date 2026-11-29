@@ -685,12 +685,12 @@ export default function App() {
         if (!res.ok || !ct.includes('application/json')) return null;
         return res.json();
       })
-      .then((data: { notifications?: FellowshipNotification[] } | null) => {
+      .then((data: { notifications?: FellowshipNotification[]; sseSupported?: boolean } | null) => {
         if (notifStreamCancelled || !data) return;
         if (Array.isArray(data.notifications)) {
           setServerNotifications(data.notifications);
         }
-        if (typeof EventSource !== 'undefined') {
+        if (typeof EventSource !== 'undefined' && data.sseSupported !== false) {
           evtSource = new EventSource('/api/notifications/stream');
           evtSource.addEventListener('notification', (ev: MessageEvent) => {
             try {

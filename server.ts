@@ -1,13 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import express from 'express';
 import type { Request, Response } from 'express';
-import {
-  generateVAPIDKeys,
-  sendNotification,
-  setVapidDetails,
-} from 'web-push';
 import { initializeApp } from 'firebase/app';
 import {
   collection,
@@ -16,308 +10,22 @@ import {
   query,
   where,
 } from 'firebase/firestore';
+import {
+  FELLOWSHIP_ID,
+  createApiApp,
+  normalizeRoleKey,
+  type DispatchNotificationParams,
+} from './server-api.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const FELLOWSHIP_ID = 'GIDEONITES';
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-const VAPID_STORE_PATH = path.join(__dirname, '.gideonites-vapid.json');
-const SUBS_STORE_PATH = path.join(__dirname, '.gideonites-push-subs.json');
-const NOTIFS_STORE_PATH = path.join(__dirname, '.gideonites-notifications.json');
-
-interface PushSubscriptionPayload {
-  endpoint: string;
-  expirationTime?: number | null;
-  keys: {
-    p256dh: string;
-    auth: string;
-  };
-}
-
-interface StoredSubscription {
-  endpoint: string;
-  subscription: PushSubscriptionPayload;
-  userId?: string;
-  role?: string;
-  platform?: string;
-  updatedAt: number;
-}
-
-interface ServerNotificationRecord {
-  id: string;
-  dedupKey?: string;
-  fellowshipId: string;
-  title: string;
-  message: string;
-  type: string;
-  targetRole: 'ALL' | 'ADMINISTRATOR' | 'EXECUTIVE';
-  recipientUserId?: string;
-  senderDeviceId?: string;
-  targetTab: string;
-  readByJson: string;
-  createdAt: number;
-}
-
-function safeReadJson<T>(filePath: string, fallback: T): T {
-  try {
-    if (!fs.existsSync(filePath)) return fallback;
-    const raw = fs.readFileSync(filePath, 'utf8');
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-function safeWriteJson(filePath: string, data: unknown): void {
-  try {
-    fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
-  } catch {
-    // Container or read-only filesystem fallback: keep state in memory
-  }
-}
-
-function normalizeRoleKey(role?: string | null): string {
-  const upper = (role || '').trim().toUpperCase();
-  if (upper === 'YOUTH_EXECUTIVE') return 'EXECUTIVE';
-  return upper;
-}
-
-function getTargetTabForType(type?: string): string {
-  switch ((type || '').toUpperCase()) {
-    case 'EVENT':
-    case 'PROGRAMME':
-      return 'home';
-    case 'COMMUNITY':
-    case 'COMMUNITY_POST':
-    case 'ANNOUNCEMENT':
-    case 'REPORT_REVIEW':
-      return 'community';
-    case 'QUIZ':
-      return 'games';
-    case 'SPIRITUAL':
-    case 'SCRIPTURE':
-      return 'spiritual';
-    case 'APPROVAL':
-    case 'FINANCE':
-      return 'profile';
-    default:
-      return 'home';
-  }
-}
-
-function isNotificationRelevant(
-  notif: { targetRole?: string; recipientUserId?: string },
-  userId?: string,
-  role?: string
-): boolean {
-  if (notif.recipientUserId && notif.recipientUserId.trim().length > 0) {
-    if (!userId) return false;
-    return notif.recipientUserId.trim() === userId.trim();
-  }
-  const target = (notif.targetRole || 'ALL').trim().toUpperCase();
-  if (!target || target === 'ALL') return true;
-  const userRole = normalizeRoleKey(role);
-  if (target === 'ADMINISTRATOR') return userRole === 'ADMINISTRATOR';
-  if (target === 'EXECUTIVE') {
-    return userRole === 'ADMINISTRATOR' || userRole === 'EXECUTIVE';
-  }
-  return true;
-}
-
-function getOrCreateVapidKeys(): {
-  publicKey: string;
-  privateKey: string;
-  subject: string;
-} {
-  const envPublic = process.env.VAPID_PUBLIC_KEY?.trim();
-  const envPrivate = process.env.VAPID_PRIVATE_KEY?.trim();
-  const subject =
-    process.env.VAPID_SUBJECT?.trim() || 'mailto:fellowship@gideonites.org';
-
-  if (envPublic && envPrivate) {
-    return { publicKey: envPublic, privateKey: envPrivate, subject };
-  }
-
-  const stored = safeReadJson<{ publicKey?: string; privateKey?: string }>(
-    VAPID_STORE_PATH,
-    {}
-  );
-  if (stored.publicKey && stored.privateKey) {
-    return {
-      publicKey: stored.publicKey,
-      privateKey: stored.privateKey,
-      subject,
-    };
-  }
-
-  const generated = generateVAPIDKeys();
-  safeWriteJson(VAPID_STORE_PATH, generated);
-  return {
-    publicKey: generated.publicKey,
-    privateKey: generated.privateKey,
-    subject,
-  };
-}
-
-const vapid = getOrCreateVapidKeys();
-setVapidDetails(vapid.subject, vapid.publicKey, vapid.privateKey);
-
-let subscriptions: StoredSubscription[] = safeReadJson<StoredSubscription[]>(
-  SUBS_STORE_PATH,
-  []
-);
-let notificationHistory: ServerNotificationRecord[] = safeReadJson<
-  ServerNotificationRecord[]
->(NOTIFS_STORE_PATH, []);
-
-const recentDedupKeys = new Map<string, number>();
-for (const n of notificationHistory) {
-  if (n.dedupKey) {
-    recentDedupKeys.set(n.dedupKey, n.createdAt);
-  }
-}
-
-const sseClients = new Set<Response>();
-
-function pruneDedupMap(): void {
-  if (recentDedupKeys.size <= 500) return;
-  const cutoff = Date.now() - 24 * 60 * 60 * 1000;
-  for (const [k, ts] of recentDedupKeys.entries()) {
-    if (ts < cutoff) recentDedupKeys.delete(k);
-  }
-}
-
-async function dispatchNotification(params: {
-  id?: string;
-  dedupKey?: string;
-  title: string;
-  message: string;
-  type?: string;
-  targetRole?: 'ALL' | 'ADMINISTRATOR' | 'EXECUTIVE';
-  recipientUserId?: string;
-  senderDeviceId?: string;
-  targetTab?: string;
-  createdAt?: number;
-  sendWebPush?: boolean;
-}): Promise<{
-  record: ServerNotificationRecord;
-  deduplicated: boolean;
-  sent: number;
-  failed: number;
-}> {
-  const now = params.createdAt ?? Date.now();
-  if (params.dedupKey) {
-    const prevTs = recentDedupKeys.get(params.dedupKey);
-    if (prevTs && now - prevTs < 60 * 60 * 1000) {
-      const existing = notificationHistory.find(
-        (item) => item.dedupKey === params.dedupKey
-      );
-      if (existing) {
-        return { record: existing, deduplicated: true, sent: 0, failed: 0 };
-      }
-    }
-    recentDedupKeys.set(params.dedupKey, now);
-    pruneDedupMap();
-  }
-
-  const typeClean = (params.type || 'ANNOUNCEMENT').trim();
-  const targetTab = params.targetTab || getTargetTabForType(typeClean);
-  const record: ServerNotificationRecord = {
-    id:
-      params.id ||
-      `srv-${now}-${Math.random().toString(36).slice(2, 7)}`,
-    ...(params.dedupKey ? { dedupKey: params.dedupKey } : {}),
-    fellowshipId: FELLOWSHIP_ID,
-    title: params.title.trim() || 'The Gideonites Alert',
-    message: params.message.trim(),
-    type: typeClean,
-    targetRole: params.targetRole || 'ALL',
-    ...(params.recipientUserId
-      ? { recipientUserId: params.recipientUserId }
-      : {}),
-    ...(params.senderDeviceId
-      ? { senderDeviceId: params.senderDeviceId }
-      : {}),
-    targetTab,
-    readByJson: '[]',
-    createdAt: now,
-  };
-
-  notificationHistory = [
-    record,
-    ...notificationHistory.filter((n) => n.id !== record.id),
-  ].slice(0, 150);
-  safeWriteJson(NOTIFS_STORE_PATH, notificationHistory);
-
-  // Broadcast via SSE to any open clients
-  const ssePayload = `event: notification\ndata: ${JSON.stringify(record)}\n\n`;
-  for (const res of sseClients) {
-    try {
-      res.write(ssePayload);
-    } catch {
-      sseClients.delete(res);
-    }
-  }
-
-  let sent = 0;
-  let failed = 0;
-
-  if (params.sendWebPush !== false && subscriptions.length > 0) {
-    const pushPayload = JSON.stringify({
-      id: record.id,
-      title: record.title,
-      message: record.message,
-      type: record.type,
-      targetTab: record.targetTab,
-      url: `/?openNotifications=true&tab=${encodeURIComponent(record.targetTab)}`,
-      tag: record.dedupKey || record.id,
-      createdAt: record.createdAt,
-    });
-
-    const staleEndpoints = new Set<string>();
-    const matchingSubs = subscriptions.filter((sub) =>
-      isNotificationRelevant(record, sub.userId, sub.role)
-    );
-
-    await Promise.all(
-      matchingSubs.map(async (sub) => {
-        try {
-          await sendNotification(sub.subscription, pushPayload, {
-            TTL: 60 * 60 * 12,
-            urgency:
-              record.title.startsWith('URGENT') || record.type === 'EVENT'
-                ? 'high'
-                : 'normal',
-          });
-          sent += 1;
-        } catch (err: unknown) {
-          failed += 1;
-          const statusCode =
-            typeof err === 'object' && err !== null && 'statusCode' in err
-              ? Number((err as { statusCode?: unknown }).statusCode)
-              : 0;
-          if (statusCode === 404 || statusCode === 410) {
-            staleEndpoints.add(sub.endpoint);
-          }
-        }
-      })
-    );
-
-    if (staleEndpoints.size > 0) {
-      subscriptions = subscriptions.filter(
-        (s) => !staleEndpoints.has(s.endpoint)
-      );
-      safeWriteJson(SUBS_STORE_PATH, subscriptions);
-    }
-  }
-
-  return { record, deduplicated: false, sent, failed };
-}
-
-function startFirestoreNotificationWatcher(): void {
+function startFirestoreNotificationWatcher(
+  dispatchNotification: (params: DispatchNotificationParams) => Promise<unknown>
+): void {
   try {
     const configPath = path.join(__dirname, 'firebase-applet-config.json');
     if (!fs.existsSync(configPath)) return;
@@ -414,7 +122,9 @@ function startFirestoreNotificationWatcher(): void {
                 continue;
               }
               const titleEn = String(data.titleEn || 'Youth Programme').trim();
-              const venue = String(data.venue || 'Living Faith Church Youth Hall').trim();
+              const venue = String(
+                data.venue || 'Living Faith Church Youth Hall'
+              ).trim();
               void dispatchNotification({
                 id: `syn-prog-${docId}`,
                 dedupKey: `prog:${docId}`,
@@ -625,200 +335,8 @@ function startFirestoreNotificationWatcher(): void {
 }
 
 async function startServer(): Promise<void> {
-  const app = express();
-  app.use(express.json({ limit: '256kb' }));
-
-  app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({
-      ok: true,
-      fellowshipId: FELLOWSHIP_ID,
-      pushConfigured: Boolean(vapid.publicKey && vapid.privateKey),
-      subscriptionsCount: subscriptions.length,
-      notificationsCount: notificationHistory.length,
-    });
-  });
-
-  app.get('/api/push/vapid-public-key', (_req: Request, res: Response) => {
-    res.json({ publicKey: vapid.publicKey });
-  });
-
-  app.post('/api/push/subscribe', (req: Request, res: Response) => {
-    const body = req.body as {
-      subscription?: PushSubscriptionPayload;
-      userId?: string;
-      role?: string;
-      platform?: string;
-    };
-    const sub = body?.subscription;
-    if (!sub?.endpoint || !sub.keys?.p256dh || !sub.keys?.auth) {
-      res.status(400).json({ error: 'Invalid Web Push subscription payload.' });
-      return;
-    }
-
-    const nextEntry: StoredSubscription = {
-      endpoint: sub.endpoint,
-      subscription: sub,
-      ...(body.userId ? { userId: body.userId } : {}),
-      ...(body.role ? { role: body.role } : {}),
-      ...(body.platform ? { platform: body.platform } : {}),
-      updatedAt: Date.now(),
-    };
-
-    subscriptions = [
-      nextEntry,
-      ...subscriptions.filter((s) => s.endpoint !== sub.endpoint),
-    ];
-    safeWriteJson(SUBS_STORE_PATH, subscriptions);
-    res.json({ ok: true, count: subscriptions.length });
-  });
-
-  app.post('/api/push/unsubscribe', (req: Request, res: Response) => {
-    const body = req.body as { endpoint?: string };
-    if (body?.endpoint) {
-      subscriptions = subscriptions.filter((s) => s.endpoint !== body.endpoint);
-      safeWriteJson(SUBS_STORE_PATH, subscriptions);
-    }
-    res.json({ ok: true, count: subscriptions.length });
-  });
-
-  app.post('/api/push/dispatch', async (req: Request, res: Response) => {
-    const body = req.body as {
-      id?: string;
-      dedupKey?: string;
-      title?: string;
-      message?: string;
-      type?: string;
-      targetRole?: 'ALL' | 'ADMINISTRATOR' | 'EXECUTIVE';
-      recipientUserId?: string;
-      senderDeviceId?: string;
-      targetTab?: string;
-      createdAt?: number;
-    };
-    if (!body?.title && !body?.message) {
-      res.status(400).json({ error: 'title or message is required.' });
-      return;
-    }
-    const result = await dispatchNotification({
-      id: body.id,
-      dedupKey: body.dedupKey,
-      title: body.title || 'The Gideonites Alert',
-      message: body.message || '',
-      type: body.type || 'ANNOUNCEMENT',
-      targetRole: body.targetRole || 'ALL',
-      recipientUserId: body.recipientUserId,
-      senderDeviceId: body.senderDeviceId,
-      targetTab: body.targetTab,
-      createdAt: body.createdAt,
-    });
-    res.json({ ok: true, ...result });
-  });
-
-  app.post('/api/push/test', async (req: Request, res: Response) => {
-    const body = req.body as {
-      endpoint?: string;
-      userId?: string;
-      title?: string;
-      message?: string;
-    };
-    const targets = body?.endpoint
-      ? subscriptions.filter((s) => s.endpoint === body.endpoint)
-      : body?.userId
-      ? subscriptions.filter((s) => s.userId === body.userId)
-      : subscriptions;
-
-    const payload = JSON.stringify({
-      id: `test-${Date.now()}`,
-      title: body?.title || 'The Gideonites — Background Push Active',
-      message:
-        body?.message ||
-        'Your device is ready to receive fellowship alerts even when the app is closed.',
-      type: 'ANNOUNCEMENT',
-      targetTab: 'home',
-      url: '/?tab=home',
-      tag: 'gideonites-push-test',
-      createdAt: Date.now(),
-    });
-
-    let sent = 0;
-    let failed = 0;
-    const staleEndpoints = new Set<string>();
-
-    await Promise.all(
-      targets.map(async (sub) => {
-        try {
-          await sendNotification(sub.subscription, payload, {
-            TTL: 300,
-            urgency: 'high',
-          });
-          sent += 1;
-        } catch (err: unknown) {
-          failed += 1;
-          const statusCode =
-            typeof err === 'object' && err !== null && 'statusCode' in err
-              ? Number((err as { statusCode?: unknown }).statusCode)
-              : 0;
-          if (statusCode === 404 || statusCode === 410) {
-            staleEndpoints.add(sub.endpoint);
-          }
-        }
-      })
-    );
-
-    if (staleEndpoints.size > 0) {
-      subscriptions = subscriptions.filter(
-        (s) => !staleEndpoints.has(s.endpoint)
-      );
-      safeWriteJson(SUBS_STORE_PATH, subscriptions);
-    }
-
-    res.json({
-      ok: true,
-      sent,
-      failed,
-      totalMatching: targets.length,
-    });
-  });
-
-  app.get('/api/notifications', (req: Request, res: Response) => {
-    const since = Number(req.query.since || 0);
-    const userId =
-      typeof req.query.userId === 'string' ? req.query.userId : undefined;
-    const role =
-      typeof req.query.role === 'string' ? req.query.role : undefined;
-
-    const filtered = notificationHistory.filter((n) => {
-      if (since > 0 && n.createdAt <= since) return false;
-      if (userId || role) {
-        return isNotificationRelevant(n, userId, role);
-      }
-      return true;
-    });
-
-    res.json({ notifications: filtered });
-  });
-
-  app.get('/api/notifications/stream', (req: Request, res: Response) => {
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
-    res.flushHeaders?.();
-    res.write('event: connected\ndata: {"ok":true}\n\n');
-
-    sseClients.add(res);
-    const heartbeat = setInterval(() => {
-      try {
-        res.write(': keepalive\n\n');
-      } catch {
-        clearInterval(heartbeat);
-        sseClients.delete(res);
-      }
-    }, 25_000);
-
-    req.on('close', () => {
-      clearInterval(heartbeat);
-      sseClients.delete(res);
-    });
-  });
+  const { app, dispatchNotification } = createApiApp({ serverless: false });
+  const expressStatic = (await import('express')).default.static;
 
   if (!IS_PROD) {
     process.env.DISABLE_HMR = 'true';
@@ -913,7 +431,7 @@ export class ErrorOverlay extends BaseHTMLElement {}
   } else {
     const distDir = path.join(__dirname, 'dist');
     app.use(
-      express.static(distDir, {
+      expressStatic(distDir, {
         setHeaders: (res, filePath) => {
           const base = path.basename(filePath);
           if (base === 'sw.js' || base === 'sw.mjs' || base === 'index.html') {
@@ -942,7 +460,7 @@ export class ErrorOverlay extends BaseHTMLElement {}
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Gideonites server listening on http://0.0.0.0:${PORT}`);
-    startFirestoreNotificationWatcher();
+    startFirestoreNotificationWatcher(dispatchNotification);
   });
 }
 
