@@ -50,6 +50,7 @@ import {
   getDisplayNameForAccount,
 } from '../utils/fellowshipLogic';
 import {
+  getEffectiveQuestionTimeLimit,
   getGameTypeDefaultTimer,
   getGameTypeDisplayName,
   getGamesHeaderBannerMeta,
@@ -129,7 +130,13 @@ export const GamesTab: React.FC<GamesTabProps> = ({
 
   // Arena / Solo runner overlay states
   const [arenaSession, setArenaSession] = useState<QuizSession | null>(null);
+  const [arenaIsLocalPractice, setArenaIsLocalPractice] = useState(false);
   const [activeSoloQuiz, setActiveSoloQuiz] = useState<GameQuiz | null>(null);
+
+  const openLiveArena = (session: QuizSession) => {
+    setArenaIsLocalPractice(false);
+    setArenaSession(session);
+  };
 
   // Modals
   const [showCreateMultiplayer, setShowCreateMultiplayer] = useState(false);
@@ -201,11 +208,61 @@ export const GamesTab: React.FC<GamesTabProps> = ({
     [gameScores]
   );
 
-  // Instant 3-Mode Launcher with solo fallback if multiplayer creation fails
+  const launchLocalPracticeMode = (mode: GameType) => {
+    const titles = buildLocalizedSessionTitles(mode);
+    const presetQuestions = PresetGameSessions.getPresetQuestions(mode, language);
+    const defaultTimer = getGameTypeDefaultTimer(mode);
+    const firstQSec = getEffectiveQuestionTimeLimit(
+      { timeLimitPerQuestionSeconds: defaultTimer },
+      presetQuestions[0]
+    );
+    const now = Date.now();
+    const practiceSession: QuizSession = {
+      id: `practice_${mode.toLowerCase()}_${now}`,
+      hostId: currentUserId,
+      hostName: displayName,
+      fellowshipId: 'GIDEONITES',
+      roomPin: 'PRACTICE',
+      titleEn: titles.titleEn,
+      titleYo: titles.titleYo,
+      titleHa: titles.titleHa,
+      titleIg: titles.titleIg,
+      description: `${getGameTypeDisplayName(mode)} • Practice Arena`,
+      gameType: mode,
+      status: 'ACTIVE',
+      scheduledStartTime: 0,
+      timeLimitPerQuestionSeconds: defaultTimer,
+      leaderboardDurationSeconds: 6,
+      currentQuestionIndex: 0,
+      totalQuestions: Math.max(1, presetQuestions.length),
+      currentSubstate: 'QUESTION_OPEN',
+      currentQuestionDeadline: now + firstQSec * 1000,
+      leaderboardDeadline: 0,
+      baseScorePerQuestion: 100,
+      speedBonusEnabled: true,
+      maxSpeedBonus: 50,
+      penaltyForIncorrect: false,
+      questionsJson: JSON.stringify(presetQuestions),
+      participantsJson: '[]',
+      participantCount: 1,
+      createdAt: now,
+      updatedAt: now,
+    };
+    setArenaIsLocalPractice(true);
+    setArenaSession(practiceSession);
+  };
+
+  // Instant 3-Mode Launcher: joins existing live showdown, lets leadership launch live,
+  // or opens an instant local practice arena for the exact chosen mode without spamming alerts.
   const handlePlayModeNow = async (mode: GameType) => {
     const existing = upcomingAndActiveSessions.find((s) => s.gameType === mode);
     if (existing) {
-      setArenaSession(existing);
+      openLiveArena(existing);
+      return;
+    }
+
+    if (!isLeadership) {
+      launchLocalPracticeMode(mode);
       return;
     }
 
@@ -229,25 +286,10 @@ export const GamesTab: React.FC<GamesTabProps> = ({
         penaltyForIncorrect: false,
         questions: PresetGameSessions.getPresetQuestions(mode, language),
       });
-      setArenaSession(created);
+      openLiveArena(created);
     } catch {
-      // Fall back cleanly to Sunday Fellowship Live Showdown Solo Arena
-      const soloQuestions = PresetGameSessions.getSoloFallbackQuestions(language).slice(0, 4);
-      const fallbackQuiz: GameQuiz = {
-        id: `fallback_${mode.toLowerCase()}_${Date.now()}`,
-        createdById: currentUserId,
-        fellowshipId: 'GIDEONITES',
-        title: 'Sunday Fellowship Live Showdown',
-        description: `${getGameTypeDisplayName(mode)} • Solo Arena Fallback`,
-        category: 'BIBLE_TRIVIA',
-        questionsJson: JSON.stringify(soloQuestions),
-        totalQuestions: soloQuestions.length,
-        timeLimitSeconds: soloQuestions.length * 15,
-        difficulty: 'Medium',
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      };
-      setActiveSoloQuiz(fallbackQuiz);
+      // Fall back cleanly to local practice arena for the exact chosen mode
+      launchLocalPracticeMode(mode);
     } finally {
       setBusyActionId(null);
     }
@@ -280,12 +322,8 @@ export const GamesTab: React.FC<GamesTabProps> = ({
   const handleStartScheduled = async (session: QuizSession) => {
     setBusyActionId(`start:${session.id}`);
     try {
-      await startScheduledSessionNow(session);
-      setArenaSession({
-        ...session,
-        status: 'ACTIVE',
-        currentSubstate: 'QUESTION_OPEN',
-      });
+      const started = await startScheduledSessionNow(session);
+      openLiveArena(started);
     } catch (err) {
       showFeedback('error', formatActionErrorMessage(err, 'Could not start scheduled session.'));
     } finally {
@@ -309,7 +347,7 @@ export const GamesTab: React.FC<GamesTabProps> = ({
     setBusyActionId(`launch:${draft.id}`);
     try {
       const live = await launchDraftSession(draft, account);
-      setArenaSession(live);
+      openLiveArena(live);
     } catch (err) {
       showFeedback('error', formatActionErrorMessage(err, 'Could not launch saved draft.'));
     } finally {
@@ -355,14 +393,22 @@ export const GamesTab: React.FC<GamesTabProps> = ({
     }
   };
 
-  // Full-screen Multiplayer Arena overlay
+  // Full-screen Multiplayer Arena overlay (reuses parent quizSessions live stream)
   if (arenaSession) {
+    const liveArenaSession = arenaIsLocalPractice
+      ? null
+      : quizSessions.find((s) => s.id === arenaSession.id) || null;
     return (
       <MultiplayerGameArena
         initialSession={arenaSession}
+        liveSession={liveArenaSession}
+        localPracticeMode={arenaIsLocalPractice}
         account={account}
         language={language}
-        onExit={() => setArenaSession(null)}
+        onExit={() => {
+          setArenaSession(null);
+          setArenaIsLocalPractice(false);
+        }}
       />
     );
   }
@@ -467,7 +513,7 @@ export const GamesTab: React.FC<GamesTabProps> = ({
           <div className="flex flex-wrap gap-2.5 pt-1">
             <button
               type="button"
-              onClick={() => setArenaSession(activeMultiplayerSession)}
+              onClick={() => openLiveArena(activeMultiplayerSession)}
               className="touch-manipulation min-h-[44px] flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-white text-[#E11D48] text-sm font-black shadow-md hover:bg-rose-50"
             >
               <Play className="w-4 h-4" />
@@ -500,7 +546,7 @@ export const GamesTab: React.FC<GamesTabProps> = ({
               type="button"
               onClick={() => {
                 if (upcomingAndActiveSessions.length > 0) {
-                  setArenaSession(upcomingAndActiveSessions[0]);
+                  openLiveArena(upcomingAndActiveSessions[0]);
                 } else {
                   void handlePlayModeNow('TRIVIA_CHALLENGE');
                 }
@@ -557,7 +603,7 @@ export const GamesTab: React.FC<GamesTabProps> = ({
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
-                    onClick={() => setArenaSession(session)}
+                    onClick={() => openLiveArena(session)}
                     className="touch-manipulation min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0F172A] dark:bg-slate-800 text-white text-xs font-bold hover:bg-slate-800 dark:hover:bg-slate-700"
                   >
                     <Clock className="w-3.5 h-3.5" />
@@ -779,7 +825,7 @@ export const GamesTab: React.FC<GamesTabProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => setArenaSession(session)}
+                  onClick={() => openLiveArena(session)}
                   className="touch-manipulation min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-[#F59E0B]/50 text-amber-800 dark:text-amber-300 text-xs font-black hover:bg-amber-100 dark:hover:bg-amber-900/50"
                 >
                   <Trophy className="w-3.5 h-3.5" />
@@ -1043,7 +1089,9 @@ export const GamesTab: React.FC<GamesTabProps> = ({
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
                     <span className="text-xs font-black text-[#E11D48] tabular-nums">
-                      {score.score} / {score.totalQuestions} pts
+                      {score.score > score.totalQuestions
+                        ? `${score.score} pts`
+                        : `${score.score} / ${score.totalQuestions} pts`}
                     </span>
                     {/* Strict Android Asymmetry: Delete icon ONLY for ADMINISTRATOR */}
                     {isAdmin && (
@@ -1110,7 +1158,7 @@ export const GamesTab: React.FC<GamesTabProps> = ({
           setShowCreateMultiplayer(false);
           setEditingDraftSession(null);
           setPreselectedVerseForCreate(null);
-          setArenaSession(session);
+          openLiveArena(session);
         }}
         onScheduledSession={() => {
           showFeedback('success', 'Multiplayer showdown scheduled and Fellowship alerted!');

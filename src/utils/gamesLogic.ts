@@ -337,14 +337,44 @@ export function mergeParticipantsJson(
     if (!prev) {
       byUserId.set(p.userId, p);
     } else {
-      const nextScore = Math.max(prev.currentScore, p.currentScore);
+      const prevLastIdx =
+        typeof prev.lastSubmittedQuestionIndex === 'number'
+          ? prev.lastSubmittedQuestionIndex
+          : -1;
+      const incLastIdx =
+        typeof p.lastSubmittedQuestionIndex === 'number'
+          ? p.lastSubmittedQuestionIndex
+          : -1;
+      const isNewerSubmission =
+        incLastIdx > prevLastIdx ||
+        p.answeredQuestionsCount > prev.answeredQuestionsCount ||
+        (p.lastAnswerTimestamp > prev.lastAnswerTimestamp &&
+          p.answeredQuestionsCount >= prev.answeredQuestionsCount);
+
+      // Allow legitimate score decreases (e.g. penaltyForIncorrect) on newer submissions,
+      // while still rejecting stale lower-score snapshots or reconnect payloads.
+      const nextScore = isNewerSubmission
+        ? Math.max(0, p.currentScore)
+        : Math.max(prev.currentScore, p.currentScore);
       const nextAnswered = Math.max(
         prev.answeredQuestionsCount,
         p.answeredQuestionsCount
       );
       const useIncomingMeta =
-        p.lastAnswerTimestamp >= prev.lastAnswerTimestamp ||
-        p.answeredQuestionsCount > prev.answeredQuestionsCount;
+        isNewerSubmission ||
+        (p.lastAnswerTimestamp >= prev.lastAnswerTimestamp &&
+          p.answeredQuestionsCount >= prev.answeredQuestionsCount);
+
+      const mergedLastSubmittedIndex = isNewerSubmission
+        ? p.lastSubmittedQuestionIndex
+        : prev.lastSubmittedQuestionIndex ?? p.lastSubmittedQuestionIndex;
+      const mergedLastSubmittedCorrect = isNewerSubmission
+        ? p.lastSubmittedCorrect
+        : prev.lastSubmittedCorrect ?? p.lastSubmittedCorrect;
+      const mergedLastSubmittedLate = isNewerSubmission
+        ? p.lastSubmittedLate
+        : prev.lastSubmittedLate ?? p.lastSubmittedLate;
+
       byUserId.set(p.userId, {
         ...prev,
         ...p,
@@ -360,6 +390,15 @@ export function mergeParticipantsJson(
           : prev.lastQuestionPoints,
         lastAnswerTimestamp: Math.max(prev.lastAnswerTimestamp, p.lastAnswerTimestamp),
         isOnline: p.isOnline ?? prev.isOnline ?? true,
+        ...(typeof mergedLastSubmittedIndex === 'number'
+          ? { lastSubmittedQuestionIndex: mergedLastSubmittedIndex }
+          : {}),
+        ...(typeof mergedLastSubmittedCorrect === 'boolean'
+          ? { lastSubmittedCorrect: mergedLastSubmittedCorrect }
+          : {}),
+        ...(typeof mergedLastSubmittedLate === 'boolean'
+          ? { lastSubmittedLate: mergedLastSubmittedLate }
+          : {}),
       });
     }
   }
@@ -392,6 +431,15 @@ function serializeCompactParticipants(list: MultiplayerParticipant[]): string {
     lastQuestionPoints: p.lastQuestionPoints,
     lastAnswerTimestamp: p.lastAnswerTimestamp,
     answeredQuestionsCount: p.answeredQuestionsCount,
+    ...(typeof p.lastSubmittedQuestionIndex === 'number'
+      ? { lastSubmittedQuestionIndex: p.lastSubmittedQuestionIndex }
+      : {}),
+    ...(typeof p.lastSubmittedCorrect === 'boolean'
+      ? { lastSubmittedCorrect: p.lastSubmittedCorrect }
+      : {}),
+    ...(typeof p.lastSubmittedLate === 'boolean'
+      ? { lastSubmittedLate: p.lastSubmittedLate }
+      : {}),
   }));
   return JSON.stringify(compact);
 }
@@ -427,12 +475,50 @@ export function kingdomRankTitle(bestScore: number): string {
   return 'Bible Explorer 🧭';
 }
 
+export function truncateAtWordBoundary(text: string, maxLen: number): string {
+  const clean = (text || '').trim().replace(/\s+/g, ' ');
+  if (clean.length <= maxLen) return clean;
+  const sliced = clean.slice(0, Math.max(1, maxLen - 1));
+  const lastSpace = sliced.lastIndexOf(' ');
+  const base = lastSpace >= Math.floor(maxLen * 0.5) ? sliced.slice(0, lastSpace) : sliced;
+  return `${base.replace(/[,;:\-]+$/, '').trim()}…`;
+}
+
+export function shuffleOptionsWithCorrectIndex(
+  options: string[],
+  correctIndex: number,
+  randomFn: () => number = Math.random
+): { options: string[]; correctIndex: number } {
+  if (options.length <= 1) {
+    return { options: [...options], correctIndex: 0 };
+  }
+  const tagged = options.map((text, idx) => ({
+    text,
+    isCorrect: idx === correctIndex,
+  }));
+  for (let i = tagged.length - 1; i > 0; i--) {
+    const j = Math.floor(clampNumber(randomFn(), 0, 0.999999) * (i + 1));
+    const tmp = tagged[i];
+    tagged[i] = tagged[j];
+    tagged[j] = tmp;
+  }
+  const nextCorrectIndex = Math.max(
+    0,
+    tagged.findIndex((item) => item.isCorrect)
+  );
+  return {
+    options: tagged.map((item) => item.text),
+    correctIndex: nextCorrectIndex,
+  };
+}
+
 export function scrambleVerse(
   verse: string,
   randomFn: () => number = Math.random
 ): string[] {
   const tokens = (verse || '')
-    .replace(/[,.;:!?"'()—[\]]/g, '')
+    .normalize('NFC')
+    .replace(/[,.;:!?"'“”‘’()[\]—–«»…]/g, '')
     .split(/\s+/)
     .map((t) => t.trim())
     .filter(Boolean);
@@ -456,9 +542,10 @@ export function scrambleVerse(
 
 export function normalizeWords(input: string): string {
   return (input || '')
+    .normalize('NFC')
     .toLowerCase()
     .trim()
-    .replace(/[^a-z0-9 ]/g, '')
+    .replace(/[^\p{L}\p{N}\s]/gu, '')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -579,6 +666,28 @@ export function computeMultiplayerPoints(params: {
   return { pointsAwarded, speedBonus, adjustedBase, clueMultiplier };
 }
 
+export function computeMultiplayerMaxPossibleScore(
+  session: Pick<
+    QuizSession,
+    'baseScorePerQuestion' | 'speedBonusEnabled' | 'maxSpeedBonus' | 'totalQuestions'
+  >,
+  questions: MultiplayerQuestion[]
+): number {
+  const speed =
+    session.speedBonusEnabled !== false ? Math.max(0, session.maxSpeedBonus ?? 50) : 0;
+  if (questions.length === 0) {
+    const count = Math.max(1, session.totalQuestions || 1);
+    const base = session.baseScorePerQuestion || 100;
+    return Math.max(100, count * (base + speed));
+  }
+  const total = questions.reduce((sum, q) => {
+    const base = q.points > 0 ? q.points : session.baseScorePerQuestion || 100;
+    const maxMult = q.gameType === 'WHO_AM_I' ? getClueMultiplier(0) : 1.0;
+    return sum + Math.floor(base * maxMult) + speed;
+  }, 0);
+  return Math.max(100, total);
+}
+
 export type AnswerSubmissionStatus =
   | 'Scored'
   | 'MissedQuestion'
@@ -623,7 +732,10 @@ export function evaluateMultiplayerAnswerSubmission(params: {
   }
 
   const ledgerKey = `${session.id}::${questionIndex}::${participant.userId}`;
-  if (alreadyAnsweredLedger.has(ledgerKey)) {
+  const alreadySubmittedOnServer =
+    typeof participant.lastSubmittedQuestionIndex === 'number' &&
+    participant.lastSubmittedQuestionIndex >= questionIndex;
+  if (alreadyAnsweredLedger.has(ledgerKey) || alreadySubmittedOnServer) {
     return {
       status: 'DuplicateRejected',
       isCorrect: false,
@@ -702,6 +814,14 @@ export function computeRankMovements(
   });
 }
 
+export function getPlayableQuestionCount(
+  session: Pick<QuizSession, 'totalQuestions'>,
+  questions: MultiplayerQuestion[]
+): number {
+  if (questions.length > 0) return questions.length;
+  return Math.max(0, Number(session.totalQuestions) || 0);
+}
+
 export function getEffectiveQuestionTimeLimit(
   session: Pick<QuizSession, 'timeLimitPerQuestionSeconds'>,
   question?: MultiplayerQuestion | null
@@ -774,7 +894,8 @@ export function computeNextSessionState(params: {
   }
 
   // status === 'ACTIVE'
-  const totalQ = Math.max(session.totalQuestions || 0, questions.length);
+  const totalQ = getPlayableQuestionCount(session, questions);
+  if (totalQ <= 0) return noChange;
   const qIdx = clampNumber(session.currentQuestionIndex || 0, 0, Math.max(0, totalQ - 1));
 
   if (substate === 'QUESTION_OPEN') {
@@ -1111,6 +1232,9 @@ export function getSessionProgressTuple(
         : 0;
     return [2, qIdx, subRank];
   }
+  if (status === 'CANCELLED') {
+    return [4, 0, 99];
+  }
   return [3, Math.max(0, Number(session.currentQuestionIndex) || 0), 99];
 }
 
@@ -1131,6 +1255,7 @@ export function reconcileMultiplayerSession(
   remote: QuizSession
 ): QuizSession {
   if (local.id !== remote.id) return remote;
+  if (normalizeSessionStatus(remote.status) === 'CANCELLED') return remote;
   const cmp = compareSessionProgress(remote, local);
 
   // Remote is strictly behind local fallback state -> preserve local state progression

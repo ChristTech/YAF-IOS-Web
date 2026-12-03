@@ -2402,18 +2402,19 @@ export async function launchDraftSession(
   });
 }
 
-export async function startScheduledSessionNow(session: QuizSession): Promise<void> {
+export async function startScheduledSessionNow(session: QuizSession): Promise<QuizSession> {
   const status = normalizeSessionStatus(session.status);
-  if (status === 'COMPLETED' || status === 'CANCELLED') return;
+  if (status === 'COMPLETED' || status === 'CANCELLED') return session;
   const qs = parseMultiplayerQuestions(session.questionsJson);
   const firstQSec = getEffectiveQuestionTimeLimit(session, qs[0]);
   const now = Date.now();
+  const nextDeadline = now + firstQSec * 1000;
   try {
     await updateDoc(doc(db, COLLECTIONS.QUIZ_SESSIONS, session.id), {
       status: 'ACTIVE',
       currentSubstate: 'QUESTION_OPEN',
       currentQuestionIndex: 0,
-      currentQuestionDeadline: now + firstQSec * 1000,
+      currentQuestionDeadline: nextDeadline,
       leaderboardDeadline: 0,
       updatedAt: serverTimestamp(),
     });
@@ -2428,6 +2429,14 @@ export async function startScheduledSessionNow(session: QuizSession): Promise<vo
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.QUIZ_SESSIONS}/${session.id}`);
   }
+  return {
+    ...session,
+    status: 'ACTIVE',
+    currentSubstate: 'QUESTION_OPEN',
+    currentQuestionIndex: 0,
+    currentQuestionDeadline: nextDeadline,
+    leaderboardDeadline: 0,
+  };
 }
 
 export async function cancelMultiplayerSession(sessionId: string): Promise<void> {
@@ -2684,28 +2693,9 @@ export async function submitMultiplayerAnswerWithTransaction(params: {
     speedBonus: number;
     newTotalScore: number;
     participant: MultiplayerParticipant;
-  } = {
-    status: 'DeadlineExpired',
-    isCorrect: false,
-    pointsAwarded: 0,
-    speedBonus: 0,
-    newTotalScore: 0,
-    participant: {
-      id: userId,
-      userId,
-      userName: displayName,
-      userRole: account.role,
-      joinedAt: submissionTimeMs,
-      joinedAtQuestionIndex: 0,
-      currentScore: 0,
-      lastQuestionPoints: 0,
-      lastAnswerTimestamp: submissionTimeMs,
-      answeredQuestionsCount: 0,
-      isOnline: true,
-    },
-  };
+  } | null = null;
 
-  try {
+  const executeTransaction = async () => {
     await runTransaction(db, async (tx) => {
       const snap = await tx.get(ref);
       if (!snap.exists()) {
@@ -2731,7 +2721,10 @@ export async function submitMultiplayerAnswerWithTransaction(params: {
         userName: displayName,
         userRole: account.role,
         joinedAt: submissionTimeMs,
-        joinedAtQuestionIndex: 0,
+        joinedAtQuestionIndex:
+          sessionObj.status === 'ACTIVE'
+            ? Math.max(0, sessionObj.currentQuestionIndex || 0)
+            : 0,
         currentScore: 0,
         lastQuestionPoints: 0,
         lastAnswerTimestamp: 0,
@@ -2806,13 +2799,40 @@ export async function submitMultiplayerAnswerWithTransaction(params: {
         participant: updatedParticipant,
       };
     });
-  } catch (err) {
+  };
+
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await executeTransaction();
+      lastErr = null;
+      break;
+    } catch (err) {
+      lastErr = err;
+      const errCode = String((err as { code?: string })?.code || '').toLowerCase();
+      const errMsg = String((err as { message?: string })?.message || '').toLowerCase();
+      const isTransientContention =
+        errCode.includes('aborted') ||
+        errCode.includes('failed-precondition') ||
+        errMsg.includes('contention') ||
+        errMsg.includes('aborted');
+      if (attempt === 0 && isTransientContention) {
+        const jitterMs = 120 + Math.floor(Math.random() * 180);
+        await new Promise((resolve) => setTimeout(resolve, jitterMs));
+        continue;
+      }
+      break;
+    }
+  }
+
+  if (lastErr || !resultOutcome) {
     handleFirestoreError(
-      err,
+      lastErr || new Error('Unable to record answer.'),
       OperationType.UPDATE,
       `${COLLECTIONS.QUIZ_SESSIONS}/${sessionId}`,
       true
     );
+    throw lastErr || new Error('Unable to record answer. Please try again.');
   }
 
   return resultOutcome;

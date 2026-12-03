@@ -28,14 +28,18 @@ import { formatActionErrorMessage, getDisplayNameForAccount } from '../../utils/
 import {
   clampNumber,
   clampRemainingSeconds,
+  computeMultiplayerMaxPossibleScore,
   computeNextSessionState,
   computeRankMovements,
+  evaluateMultiplayerAnswerSubmission,
   getClueProgress,
   getEffectiveQuestionTimeLimit,
   getGameTypeDisplayName,
+  getPlayableQuestionCount,
   getSessionTitle,
   isGamesGuest,
   isGamesLeadership,
+  mergeParticipantsJson,
   normalizeSessionStatus,
   parseMultiplayerParticipants,
   parseMultiplayerQuestions,
@@ -52,6 +56,8 @@ import type {
 
 interface MultiplayerGameArenaProps {
   initialSession: QuizSession;
+  liveSession?: QuizSession | null;
+  localPracticeMode?: boolean;
   account: FellowshipAccount;
   language: LanguageCode;
   onExit: () => void;
@@ -72,6 +78,8 @@ function safeTriggerFeedback(isCorrect?: boolean): void {
 
 export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
   initialSession,
+  liveSession,
+  localPracticeMode = false,
   account,
   language,
   onExit,
@@ -80,6 +88,8 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [statusError, setStatusError] = useState<string | null>(null);
   const [startingEarly, setStartingEarly] = useState(false);
+  const [endingSession, setEndingSession] = useState(false);
+  const [joiningSession, setJoiningSession] = useState(false);
 
   // Per-question user interaction state
   const [selectedTriviaOption, setSelectedTriviaOption] = useState<string | null>(null);
@@ -90,14 +100,22 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
   const [submittedByQuestion, setSubmittedByQuestion] = useState<
     Record<string, { isCorrect: boolean; pointsAwarded: number; isLate: boolean }>
   >({});
+  const [previousRanks, setPreviousRanks] = useState<Map<string, number>>(() => new Map());
 
   const answeredLedgerRef = useRef<Set<string>>(new Set());
   const joinedSessionRef = useRef<string | null>(null);
   const savedPodiumRef = useRef<string | null>(null);
-  const previousRanksRef = useRef<Map<string, number>>(new Map());
   const lastRankRoundRef = useRef<number>(-1);
   const lastTransitionKeyRef = useRef<string>('');
   const initializedDeadlineKeyRef = useRef<string>('');
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const myUserId = account.userId || account.id;
   const displayName = getDisplayNameForAccount(account);
@@ -105,12 +123,21 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
   const isGuest = isGamesGuest(account.role);
 
   const isHostDevice =
+    localPracticeMode ||
     session.hostId === auth.currentUser?.uid ||
     session.hostId === account.userId ||
     session.hostId === account.id;
 
-  // Real-time subscription to /quiz_sessions/{sessionId} with monotonic guard
+  // Reuse parent live subscription when provided to avoid duplicate Firestore reads
   useEffect(() => {
+    if (localPracticeMode || !liveSession) return;
+    if (liveSession.id !== initialSession.id) return;
+    setSession((prev) => reconcileMultiplayerSession(prev, liveSession));
+  }, [liveSession, initialSession.id, localPracticeMode]);
+
+  // Standalone fallback listener only if parent did not pass liveSession
+  useEffect(() => {
+    if (localPracticeMode || liveSession !== undefined) return;
     const ref = doc(db, COLLECTIONS.QUIZ_SESSIONS, initialSession.id);
     const unsub = onSnapshot(
       ref,
@@ -125,12 +152,14 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
       }
     );
     return () => unsub();
-  }, [initialSession.id]);
+  }, [initialSession.id, liveSession, localPracticeMode]);
 
   const questions = useMemo(
     () => parseMultiplayerQuestions(session.questionsJson),
     [session.questionsJson]
   );
+
+  const playableQuestionCount = Math.max(1, getPlayableQuestionCount(session, questions));
 
   const participants = useMemo(
     () => sortMultiplayerParticipants(parseMultiplayerParticipants(session.participantsJson)),
@@ -152,18 +181,68 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
   const currentQuestion = questions[currentQIndex] || null;
   const qTimeLimitSec = getEffectiveQuestionTimeLimit(session, currentQuestion);
 
-  // Join session via Firestore transaction when entering SCHEDULED or ACTIVE game
+  // Hydrate answered ledger from server participant state so re-entry/refresh stays locked
+  useEffect(() => {
+    const serverIdx = myParticipant?.lastSubmittedQuestionIndex;
+    if (typeof serverIdx === 'number' && serverIdx >= 0) {
+      for (let i = 0; i <= serverIdx; i++) {
+        answeredLedgerRef.current.add(`${session.id}::${i}::${myUserId}`);
+      }
+    }
+  }, [myParticipant?.lastSubmittedQuestionIndex, session.id, myUserId]);
+
+  // Join session via Firestore transaction (or locally in practice mode)
   useEffect(() => {
     if (
       (status === 'SCHEDULED' || status === 'ACTIVE') &&
       joinedSessionRef.current !== session.id
     ) {
       joinedSessionRef.current = session.id;
-      void joinSessionWithTransaction(session.id, account);
-    }
-  }, [session.id, status, account]);
+      if (localPracticeMode) {
+        const localParticipant: MultiplayerParticipant = {
+          id: myUserId,
+          userId: myUserId,
+          userName: displayName,
+          userRole: account.role,
+          joinedAt: Date.now(),
+          joinedAtQuestionIndex: 0,
+          currentScore: 0,
+          lastQuestionPoints: 0,
+          lastAnswerTimestamp: 0,
+          answeredQuestionsCount: 0,
+          isOnline: true,
+        };
+        setSession((prev) => {
+          const merged = mergeParticipantsJson(prev.participantsJson, [localParticipant]);
+          return {
+            ...prev,
+            participantsJson: merged.participantsJson,
+            participantCount: merged.participantCount,
+          };
+        });
+        return;
+      }
 
-  // Reset per-question inputs & capture pre-intermission ranks on round change
+      setJoiningSession(true);
+      void joinSessionWithTransaction(session.id, account)
+        .then((joined) => {
+          if (!isMountedRef.current) return;
+          setSession((prev) => {
+            const merged = mergeParticipantsJson(prev.participantsJson, [joined]);
+            return {
+              ...prev,
+              participantsJson: merged.participantsJson,
+              participantCount: Math.max(prev.participantCount, merged.participantCount),
+            };
+          });
+        })
+        .finally(() => {
+          if (isMountedRef.current) setJoiningSession(false);
+        });
+    }
+  }, [session.id, status, account, localPracticeMode, myUserId, displayName]);
+
+  // Reset per-question inputs on round change
   useEffect(() => {
     setSelectedTriviaOption(null);
     setWhoAmIInput('');
@@ -181,34 +260,61 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
     }
   }, [currentQIndex, currentQuestion?.id]);
 
-  // Snapshot ranks just before/at QUESTION_OPEN so LEADERBOARD computes ▲/▼ deltas accurately
+  // Snapshot ranks at QUESTION_OPEN into state so LEADERBOARD recomputes ▲/▼ deltas accurately
   useEffect(() => {
-    if (status === 'ACTIVE' && substate === 'QUESTION_OPEN' && lastRankRoundRef.current !== currentQIndex) {
+    if (
+      status === 'ACTIVE' &&
+      substate === 'QUESTION_OPEN' &&
+      lastRankRoundRef.current !== currentQIndex
+    ) {
       lastRankRoundRef.current = currentQIndex;
       const map = new Map<string, number>();
       participants.forEach((p, idx) => map.set(p.userId, idx + 1));
-      previousRanksRef.current = map;
+      setPreviousRanks(map);
     }
   }, [status, substate, currentQIndex, participants]);
 
-  // Synchronized evaluation & monotonic local/host transition check
+  // Keep latest sync context in a ref so the 500ms interval does not thrash on every snapshot
+  const syncContextRef = useRef({
+    session,
+    questions,
+    isHostDevice,
+    isLeadership,
+    status,
+    substate,
+    currentQIndex,
+    localPracticeMode,
+  });
+  syncContextRef.current = {
+    session,
+    questions,
+    isHostDevice,
+    isLeadership,
+    status,
+    substate,
+    currentQIndex,
+    localPracticeMode,
+  };
+
+  // Synchronized evaluation & monotonic local/host transition check with retry on contention
   const syncSessionState = useCallback(() => {
     const now = Date.now();
     setNowMs(now);
 
-    if (status === 'DRAFT' || status === 'COMPLETED' || status === 'CANCELLED') {
+    const ctx = syncContextRef.current;
+    if (ctx.status === 'DRAFT' || ctx.status === 'COMPLETED' || ctx.status === 'CANCELLED') {
       return;
     }
 
     const transition = computeNextSessionState({
-      session,
-      questions,
+      session: ctx.session,
+      questions: ctx.questions,
       nowMs: now,
-      isHostDevice,
+      isHostDevice: ctx.isHostDevice,
     });
 
     if (transition.changed) {
-      const key = `${session.id}:${status}:${substate}:${currentQIndex}->${transition.nextStatus}:${transition.nextSubstate}:${transition.nextQuestionIndex}`;
+      const key = `${ctx.session.id}:${ctx.status}:${ctx.substate}:${ctx.currentQIndex}->${transition.nextStatus}:${transition.nextSubstate}:${transition.nextQuestionIndex}`;
       if (lastTransitionKeyRef.current !== key) {
         lastTransitionKeyRef.current = key;
         setSession((prev) =>
@@ -221,18 +327,27 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
             leaderboardDeadline: transition.nextLeaderboardDeadline,
           })
         );
-        if (isHostDevice || isLeadership) {
-          void advanceMultiplayerSessionState(session.id, {
+        if (!ctx.localPracticeMode && (ctx.isHostDevice || ctx.isLeadership)) {
+          void advanceMultiplayerSessionState(ctx.session.id, {
             status: transition.nextStatus,
             currentSubstate: transition.nextSubstate,
             currentQuestionIndex: transition.nextQuestionIndex,
             currentQuestionDeadline: transition.nextQuestionDeadline,
             leaderboardDeadline: transition.nextLeaderboardDeadline,
+          }).then((ok) => {
+            if (!ok) {
+              // Allow retry if transaction conflicted or temporarily failed
+              window.setTimeout(() => {
+                if (lastTransitionKeyRef.current === key) {
+                  lastTransitionKeyRef.current = '';
+                }
+              }, 1200);
+            }
           });
         }
       }
     }
-  }, [session, questions, isHostDevice, isLeadership, status, substate, currentQIndex]);
+  }, []);
 
   // Ensure uninitialized ACTIVE QUESTION_OPEN or LEADERBOARD gets a one-time countdown deadline
   useEffect(() => {
@@ -250,13 +365,21 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
         ...prev,
         currentQuestionDeadline: nextDeadline,
       }));
-      if (isHostDevice || isLeadership) {
+      if (!localPracticeMode && (isHostDevice || isLeadership)) {
         void advanceMultiplayerSessionState(session.id, {
           status: 'ACTIVE',
           currentSubstate: 'QUESTION_OPEN',
           currentQuestionIndex: currentQIndex,
           currentQuestionDeadline: nextDeadline,
           leaderboardDeadline: 0,
+        }).then((ok) => {
+          if (!ok) {
+            window.setTimeout(() => {
+              if (initializedDeadlineKeyRef.current === initKey) {
+                initializedDeadlineKeyRef.current = '';
+              }
+            }, 1200);
+          }
         });
       }
       return;
@@ -277,13 +400,21 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
         ...prev,
         leaderboardDeadline: nextLbDeadline,
       }));
-      if (isHostDevice || isLeadership) {
+      if (!localPracticeMode && (isHostDevice || isLeadership)) {
         void advanceMultiplayerSessionState(session.id, {
           status: 'ACTIVE',
           currentSubstate: 'LEADERBOARD',
           currentQuestionIndex: currentQIndex,
           currentQuestionDeadline: session.currentQuestionDeadline || 0,
           leaderboardDeadline: nextLbDeadline,
+        }).then((ok) => {
+          if (!ok) {
+            window.setTimeout(() => {
+              if (initializedDeadlineKeyRef.current === initKey) {
+                initializedDeadlineKeyRef.current = '';
+              }
+            }, 1200);
+          }
         });
       }
     }
@@ -298,6 +429,7 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
     isHostDevice,
     isLeadership,
     currentQIndex,
+    localPracticeMode,
   ]);
 
   // 500ms ticker loop (slowed to 2000ms when COMPLETED) + iOS visibility/focus/pageshow listeners
@@ -319,17 +451,14 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
     };
   }, [syncSessionState, status]);
 
-  // Idempotent score recording on COMPLETED podium for non-GUEST participants
+  // Idempotent score recording on COMPLETED podium for non-GUEST participants (waits for pending submission)
   useEffect(() => {
-    if (status !== 'COMPLETED' || isGuest) return;
+    if (status !== 'COMPLETED' || isGuest || submittingAnswer) return;
     if (!myParticipant) return;
     if (savedPodiumRef.current === session.id) return;
     savedPodiumRef.current = session.id;
 
-    const totalPossible = Math.max(
-      questions.length * (session.baseScorePerQuestion || 100),
-      100
-    );
+    const totalPossible = computeMultiplayerMaxPossibleScore(session, questions);
     const totalSeconds = Math.max(
       1,
       questions.length * (session.timeLimitPerQuestionSeconds || 20)
@@ -346,19 +475,45 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
   }, [
     status,
     isGuest,
+    submittingAnswer,
     myParticipant,
     session,
-    questions.length,
+    questions,
     myUserId,
     account,
     language,
   ]);
 
   const roundOutcomeKey = `${session.id}::${currentQIndex}`;
+  const serverSubmittedThisRound =
+    typeof myParticipant?.lastSubmittedQuestionIndex === 'number' &&
+    myParticipant.lastSubmittedQuestionIndex >= currentQIndex;
+
+  const handleEndSession = async () => {
+    if (endingSession) return;
+    setStatusError(null);
+    if (localPracticeMode) {
+      setSession((prev) => ({
+        ...prev,
+        status: 'COMPLETED',
+        currentSubstate: 'LEADERBOARD',
+      }));
+      return;
+    }
+    setEndingSession(true);
+    try {
+      await endMultiplayerSession(session.id);
+    } catch (err) {
+      setStatusError(formatActionErrorMessage(err, 'Unable to end showdown. Please retry.'));
+    } finally {
+      if (isMountedRef.current) setEndingSession(false);
+    }
+  };
 
   const handleAnswerSubmission = async (submittedAnswer: string) => {
     if (!currentQuestion || submittingAnswer) return;
-    if (submittedByQuestion[roundOutcomeKey]) return;
+    if (joiningSession && !myParticipant) return;
+    if (submittedByQuestion[roundOutcomeKey] || serverSubmittedThisRound) return;
     const qDeadline = session.currentQuestionDeadline ?? 0;
     if (qDeadline > 0 && Date.now() > qDeadline) {
       syncSessionState();
@@ -368,6 +523,74 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
     setSubmittingAnswer(true);
 
     try {
+      if (localPracticeMode) {
+        const submissionTimeMs = Date.now();
+        const existingParticipant: MultiplayerParticipant = myParticipant || {
+          id: myUserId,
+          userId: myUserId,
+          userName: displayName,
+          userRole: account.role,
+          joinedAt: submissionTimeMs,
+          joinedAtQuestionIndex: 0,
+          currentScore: 0,
+          lastQuestionPoints: 0,
+          lastAnswerTimestamp: 0,
+          answeredQuestionsCount: 0,
+          isOnline: true,
+        };
+        const evalRes = evaluateMultiplayerAnswerSubmission({
+          session,
+          question: currentQuestion,
+          questionIndex: currentQIndex,
+          participant: existingParticipant,
+          submittedAnswer,
+          submissionTimeMs,
+          alreadyAnsweredLedger: answeredLedgerRef.current,
+        });
+
+        if (evalRes.status === 'DuplicateRejected') {
+          answeredLedgerRef.current.add(`${session.id}::${currentQIndex}::${myUserId}`);
+          setStatusError('Your answer for this round was already recorded.');
+        } else if (evalRes.status === 'MissedQuestion') {
+          setStatusError('You joined after this round began — ready for the next round!');
+        } else {
+          const isLate = evalRes.status === 'DeadlineExpired';
+          const updatedParticipant: MultiplayerParticipant = {
+            ...existingParticipant,
+            currentScore: evalRes.newTotalScore,
+            lastQuestionPoints: isLate ? 0 : evalRes.pointsAwarded,
+            lastAnswerTimestamp: submissionTimeMs,
+            answeredQuestionsCount: Math.max(
+              existingParticipant.answeredQuestionsCount + 1,
+              currentQIndex + 1
+            ),
+            isOnline: true,
+            lastSubmittedQuestionIndex: currentQIndex,
+            lastSubmittedCorrect: evalRes.isCorrect,
+            lastSubmittedLate: isLate,
+          };
+          setSession((prev) => {
+            const merged = mergeParticipantsJson(prev.participantsJson, [updatedParticipant]);
+            return {
+              ...prev,
+              participantsJson: merged.participantsJson,
+              participantCount: merged.participantCount,
+            };
+          });
+          answeredLedgerRef.current.add(`${session.id}::${currentQIndex}::${myUserId}`);
+          safeTriggerFeedback(evalRes.isCorrect);
+          setSubmittedByQuestion((prev) => ({
+            ...prev,
+            [roundOutcomeKey]: {
+              isCorrect: evalRes.isCorrect,
+              pointsAwarded: evalRes.pointsAwarded,
+              isLate,
+            },
+          }));
+        }
+        return;
+      }
+
       const res = await submitMultiplayerAnswerWithTransaction({
         sessionId: session.id,
         question: currentQuestion,
@@ -379,10 +602,23 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
       });
 
       if (res.status === 'MissedQuestion') {
+        setSelectedTriviaOption(null);
         setStatusError('You joined after this round began — ready for the next round!');
-      } else if (res.status !== 'DuplicateRejected') {
+      } else if (res.status === 'DuplicateRejected') {
+        answeredLedgerRef.current.add(`${session.id}::${currentQIndex}::${myUserId}`);
+        setStatusError('Your answer for this round was already recorded.');
+      } else {
         answeredLedgerRef.current.add(`${session.id}::${currentQIndex}::${myUserId}`);
         safeTriggerFeedback(res.isCorrect);
+        // Optimistically reflect the committed participant score so final podium saves stay accurate
+        setSession((prev) => {
+          const merged = mergeParticipantsJson(prev.participantsJson, [res.participant]);
+          return {
+            ...prev,
+            participantsJson: merged.participantsJson,
+            participantCount: Math.max(prev.participantCount, merged.participantCount),
+          };
+        });
         setSubmittedByQuestion((prev) => ({
           ...prev,
           [roundOutcomeKey]: {
@@ -393,17 +629,20 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
         }));
       }
     } catch (err) {
-      setStatusError(formatActionErrorMessage(err, 'Unable to submit answer.'));
+      setSelectedTriviaOption(null);
+      setStatusError(
+        formatActionErrorMessage(err, 'Unable to submit answer. Tap again to retry.')
+      );
     } finally {
-      setSubmittingAnswer(false);
+      if (isMountedRef.current) setSubmittingAnswer(false);
     }
   };
 
   const sessionTitle = getSessionTitle(session, language);
 
   const rankedParticipants = useMemo(
-    () => computeRankMovements(participants, previousRanksRef.current),
-    [participants]
+    () => computeRankMovements(participants, previousRanks),
+    [participants, previousRanks]
   );
 
   const top5Participants = rankedParticipants.slice(0, 5);
@@ -441,10 +680,13 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
       : null;
 
   const isLateJoiner = (myParticipant?.joinedAtQuestionIndex || 0) > 0;
-  const hasSubmittedThisRound = Boolean(submittedByQuestion[roundOutcomeKey]);
+  const hasSubmittedThisRound = Boolean(
+    submittedByQuestion[roundOutcomeKey] || serverSubmittedThisRound
+  );
   const myRoundOutcome = submittedByQuestion[roundOutcomeKey];
   const isQuestionExpired =
     (session.currentQuestionDeadline ?? 0) > 0 && questionRemainingSec <= 0;
+  const isJoiningGuardActive = joiningSession && !myParticipant;
 
   // State 5: CANCELLED
   if (status === 'CANCELLED') {
@@ -654,6 +896,15 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
             </div>
           </div>
 
+          {statusError && (
+            <div
+              role="alert"
+              className="rounded-xl bg-[#9F1239]/40 border border-[#FB7185] px-3.5 py-2 text-xs font-bold text-[#FECDD3]"
+            >
+              {statusError}
+            </div>
+          )}
+
           <div className="flex flex-wrap gap-2.5">
             <button
               type="button"
@@ -662,16 +913,22 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
             >
               Leave Lobby
             </button>
-            {isLeadership && (
+            {isLeadership && !localPracticeMode && (
               <button
                 type="button"
                 disabled={startingEarly}
                 onClick={async () => {
+                  setStatusError(null);
                   setStartingEarly(true);
                   try {
-                    await startScheduledSessionNow(session);
+                    const started = await startScheduledSessionNow(session);
+                    setSession((prev) => reconcileMultiplayerSession(prev, started));
+                  } catch (err) {
+                    setStatusError(
+                      formatActionErrorMessage(err, 'Unable to start showdown right now.')
+                    );
                   } finally {
-                    setStartingEarly(false);
+                    if (isMountedRef.current) setStartingEarly(false);
                   }
                 }}
                 className="flex-1 min-w-[160px] min-h-[44px] rounded-xl bg-[#E11D48] text-white text-sm font-extrabold disabled:opacity-50"
@@ -687,7 +944,7 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
 
   // State 3: ACTIVE / LEADERBOARD (Inter-round Intermission)
   if (substate === 'LEADERBOARD') {
-    const isFinalNext = currentQIndex + 1 >= Math.max(questions.length, session.totalQuestions);
+    const isFinalNext = currentQIndex + 1 >= playableQuestionCount;
     const questionCompleted =
       myRoundOutcome ||
       (myParticipant?.lastSubmittedQuestionIndex === currentQIndex
@@ -701,6 +958,15 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
     return (
       <div className="fixed inset-0 z-[45] overflow-y-auto overscroll-contain bg-[#0F172A] text-white flex flex-col pt-[env(safe-area-inset-top)] pb-[calc(2rem+env(safe-area-inset-bottom))]">
         <div className="max-w-2xl w-full mx-auto px-4 py-5 space-y-4">
+          {statusError && (
+            <div
+              role="alert"
+              className="rounded-xl bg-[#9F1239]/40 border border-[#FB7185] px-3.5 py-2 text-xs font-bold text-[#FECDD3]"
+            >
+              {statusError}
+            </div>
+          )}
+
           {/* Countdown Banner */}
           <div className="rounded-2xl bg-[#111827] border border-[#1E293B] p-4 flex items-center justify-between gap-3">
             <div>
@@ -708,7 +974,7 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
                 {isFinalNext ? 'FINAL PODIUM IN' : 'NEXT QUESTION STARTS IN'}
               </span>
               <p className="text-xs text-[#94A3B8]">
-                Round {currentQIndex + 1} of {questions.length}
+                Round {currentQIndex + 1} of {playableQuestionCount}
               </p>
             </div>
             <div className="w-12 h-12 rounded-xl bg-[#E11D48] flex items-center justify-center font-mono text-lg font-extrabold tabular-nums">
@@ -845,13 +1111,14 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
             >
               Exit to Games Hub
             </button>
-            {isLeadership && (
+            {(isLeadership || localPracticeMode) && (
               <button
                 type="button"
-                onClick={() => void endMultiplayerSession(session.id)}
-                className="min-h-[44px] px-4 rounded-xl border border-[#FB7185]/40 text-[#FB7185] text-xs font-bold"
+                disabled={endingSession}
+                onClick={() => void handleEndSession()}
+                className="min-h-[44px] px-4 rounded-xl border border-[#FB7185]/40 text-[#FB7185] text-xs font-bold disabled:opacity-50"
               >
-                End Game
+                {endingSession ? 'Ending...' : 'End Game'}
               </button>
             )}
           </div>
@@ -877,7 +1144,8 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
 
           <div className="text-center min-w-0">
             <span className="text-[11px] font-bold text-[#F59E0B] block">
-              Round {currentQIndex + 1} of {Math.max(questions.length, session.totalQuestions)}
+              {localPracticeMode ? 'Practice • ' : ''}Round {currentQIndex + 1} of{' '}
+              {playableQuestionCount}
             </span>
             <h2 className="text-xs font-bold truncate max-w-[180px] sm:max-w-xs">
               {sessionTitle}
@@ -951,7 +1219,12 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
                       <button
                         key={idx}
                         type="button"
-                        disabled={hasSubmittedThisRound || submittingAnswer || isQuestionExpired}
+                        disabled={
+                          hasSubmittedThisRound ||
+                          submittingAnswer ||
+                          isQuestionExpired ||
+                          isJoiningGuardActive
+                        }
                         onClick={() => {
                           setSelectedTriviaOption(opt);
                           void handleAnswerSubmission(opt);
@@ -1025,6 +1298,10 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
                   <div className="rounded-xl bg-[#1E293B] border border-[#38BDF8]/50 px-4 py-3 text-xs font-extrabold text-[#38BDF8] text-center">
                     Answer Submitted • {questionRemainingSec}s remaining
                   </div>
+                ) : isQuestionExpired ? (
+                  <div className="rounded-xl bg-[#78350F]/40 border border-[#F59E0B] px-4 py-3 text-xs font-extrabold text-[#FCD34D] text-center">
+                    Time&apos;s Up • Revealing round standings...
+                  </div>
                 ) : (
                   <form
                     onSubmit={(e) => {
@@ -1037,13 +1314,19 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
                     <input
                       type="text"
                       value={whoAmIInput}
+                      disabled={submittingAnswer || isQuestionExpired || isJoiningGuardActive}
                       onChange={(e) => setWhoAmIInput(e.target.value)}
                       placeholder="Type the Bible character or answer..."
-                      className="flex-1 min-w-[200px] min-h-[46px] px-4 rounded-xl bg-[#111827] border border-[#334155] text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#F59E0B]"
+                      className="flex-1 min-w-[200px] min-h-[46px] px-4 rounded-xl bg-[#111827] border border-[#334155] text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#F59E0B] disabled:opacity-50"
                     />
                     <button
                       type="submit"
-                      disabled={submittingAnswer || isQuestionExpired || !whoAmIInput.trim()}
+                      disabled={
+                        submittingAnswer ||
+                        isQuestionExpired ||
+                        isJoiningGuardActive ||
+                        !whoAmIInput.trim()
+                      }
                       className="min-h-[46px] px-5 rounded-xl bg-[#E11D48] text-white text-sm font-extrabold inline-flex items-center gap-1.5 disabled:opacity-50 touch-manipulation"
                     >
                       <Send className="w-4 h-4" />
@@ -1075,7 +1358,12 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
                     </span>
                     <button
                       type="button"
-                      disabled={hasSubmittedThisRound}
+                      disabled={
+                        hasSubmittedThisRound ||
+                        submittingAnswer ||
+                        isQuestionExpired ||
+                        isJoiningGuardActive
+                      }
                       onClick={() => {
                         setReconstructedWords([]);
                         setScrambledPool(
@@ -1102,7 +1390,12 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
                         <button
                           key={`${w}-${idx}`}
                           type="button"
-                          disabled={hasSubmittedThisRound}
+                          disabled={
+                            hasSubmittedThisRound ||
+                            submittingAnswer ||
+                            isQuestionExpired ||
+                            isJoiningGuardActive
+                          }
                           onClick={() => {
                             setReconstructedWords((prev) =>
                               prev.filter((_, i) => i !== idx)
@@ -1112,7 +1405,7 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
                               { id: `ret-${Date.now()}-${idx}`, word: w },
                             ]);
                           }}
-                          className="min-h-[36px] px-3 rounded-xl bg-[#E11D48] text-white text-xs font-bold touch-manipulation"
+                          className="min-h-[36px] px-3 rounded-xl bg-[#E11D48] text-white text-xs font-bold touch-manipulation disabled:opacity-50"
                         >
                           {w}
                         </button>
@@ -1131,14 +1424,19 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
                       <button
                         key={tile.id}
                         type="button"
-                        disabled={hasSubmittedThisRound}
+                        disabled={
+                          hasSubmittedThisRound ||
+                          submittingAnswer ||
+                          isQuestionExpired ||
+                          isJoiningGuardActive
+                        }
                         onClick={() => {
                           setScrambledPool((prev) =>
                             prev.filter((item) => item.id !== tile.id)
                           );
                           setReconstructedWords((prev) => [...prev, tile.word]);
                         }}
-                        className="min-h-[38px] px-3.5 rounded-xl bg-[#1E293B] hover:bg-[#334155] border border-[#334155] text-white text-xs font-bold touch-manipulation"
+                        className="min-h-[38px] px-3.5 rounded-xl bg-[#1E293B] hover:bg-[#334155] border border-[#334155] text-white text-xs font-bold touch-manipulation disabled:opacity-50"
                       >
                         {tile.word}
                       </button>
@@ -1150,10 +1448,19 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
                   <div className="rounded-xl bg-[#1E293B] border border-[#38BDF8]/50 px-4 py-3 text-xs font-extrabold text-[#38BDF8] text-center">
                     Verse Submitted • {questionRemainingSec}s remaining
                   </div>
+                ) : isQuestionExpired ? (
+                  <div className="rounded-xl bg-[#78350F]/40 border border-[#F59E0B] px-4 py-3 text-xs font-extrabold text-[#FCD34D] text-center">
+                    Time&apos;s Up • Revealing round standings...
+                  </div>
                 ) : (
                   <button
                     type="button"
-                    disabled={submittingAnswer || isQuestionExpired || reconstructedWords.length === 0}
+                    disabled={
+                      submittingAnswer ||
+                      isQuestionExpired ||
+                      isJoiningGuardActive ||
+                      reconstructedWords.length === 0
+                    }
                     onClick={() =>
                       void handleAnswerSubmission(reconstructedWords.join(' '))
                     }
@@ -1182,14 +1489,15 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
           </div>
         )}
 
-        {isLeadership && (
+        {(isLeadership || localPracticeMode) && (
           <div className="pt-2 flex justify-end">
             <button
               type="button"
-              onClick={() => void endMultiplayerSession(session.id)}
-              className="min-h-[38px] px-4 rounded-xl border border-[#FB7185]/40 text-[#FB7185] text-xs font-bold"
+              disabled={endingSession}
+              onClick={() => void handleEndSession()}
+              className="min-h-[38px] px-4 rounded-xl border border-[#FB7185]/40 text-[#FB7185] text-xs font-bold disabled:opacity-50"
             >
-              End Showdown Early
+              {endingSession ? 'Ending...' : 'End Showdown Early'}
             </button>
           </div>
         )}

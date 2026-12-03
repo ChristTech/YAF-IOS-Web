@@ -3,6 +3,10 @@ import { BookOpen, Plus, Trash2, X } from 'lucide-react';
 import { BiblePickerModal } from '../BiblePickerModal';
 import { createSoloGameQuiz } from '../../services/fellowshipService';
 import { formatActionErrorMessage } from '../../utils/fellowshipLogic';
+import {
+  shuffleOptionsWithCorrectIndex,
+  truncateAtWordBoundary,
+} from '../../utils/gamesLogic';
 import type {
   DailyScriptureDoc,
   FellowshipAccount,
@@ -398,15 +402,18 @@ export const CreateSoloQuizModal: React.FC<CreateSoloQuizModalProps> = ({
         onPickVerse={(v) => {
           if (pickerTargetIdx === null) return;
           if (pickerTargetIdx === -1) {
-            const newQ: SoloQuizQuestion = {
-              id: `sq_${Date.now()}_${questions.length + 1}`,
-              question: `Which Bible verse says: "${v.text.slice(0, 120)}${v.text.length > 120 ? '...' : ''}"?`,
-              options: [v.reference, 'Psalm 23:1', 'Romans 8:28', 'John 14:6'].map((opt, i) =>
+            const rawOptions = [v.reference, 'Psalm 23:1', 'Romans 8:28', 'John 14:6'].map(
+              (opt, i) =>
                 i > 0 && opt.toLowerCase() === v.reference.toLowerCase()
                   ? 'Genesis 1:1'
                   : opt
-              ),
-              correctAnswerIndex: 0,
+            );
+            const shuffled = shuffleOptionsWithCorrectIndex(rawOptions, 0);
+            const newQ: SoloQuizQuestion = {
+              id: `sq_${Date.now()}_${questions.length + 1}`,
+              question: `Which Bible verse says: "${truncateAtWordBoundary(v.text, 120)}"?`,
+              options: shuffled.options,
+              correctAnswerIndex: shuffled.correctIndex,
               scriptureRef: v.reference,
             };
             setQuestions((prev) => [...prev, newQ]);

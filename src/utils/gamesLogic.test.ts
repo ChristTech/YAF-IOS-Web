@@ -6,6 +6,7 @@ import {
   buildSoloSimulatedStandings,
   clampRemainingSeconds,
   compareSessionProgress,
+  computeMultiplayerMaxPossibleScore,
   computeMultiplayerPoints,
   computeNextSessionState,
   computeRankMovements,
@@ -20,6 +21,7 @@ import {
   getClueProgress,
   getGamesHeaderBannerMeta,
   getMemberProgressStats,
+  getPlayableQuestionCount,
   getSessionTitle,
   isGamesAdmin,
   isGamesExecutive,
@@ -37,7 +39,9 @@ import {
   reconcileMultiplayerSession,
   reduceSoloQuizState,
   scrambleVerse,
+  shuffleOptionsWithCorrectIndex,
   sortMultiplayerParticipants,
+  truncateAtWordBoundary,
 } from './gamesLogic';
 import { PresetGameSessions, buildLocalizedSessionTitles } from '../data/presetGameSessions';
 import { extractScriptureOfTheDay, parseLineOrJsonBibleVerses } from './fellowshipLogic';
@@ -785,7 +789,7 @@ test('reconcileMultiplayerSession prevents stale onSnapshot regression and timer
     75_000
   );
 
-  // Remote COMPLETED always wins
+  // Remote COMPLETED always wins over ACTIVE
   const remoteCompleted: QuizSession = {
     ...base,
     status: 'COMPLETED',
@@ -793,5 +797,159 @@ test('reconcileMultiplayerSession prevents stale onSnapshot regression and timer
   };
   assert.ok(compareSessionProgress(remoteCompleted, localQ1) > 0);
   assert.equal(reconcileMultiplayerSession(localQ1, remoteCompleted).status, 'COMPLETED');
+
+  // Remote CANCELLED always wins even if non-host locally ticked into COMPLETED at a higher round
+  const remoteCancelled: QuizSession = {
+    ...base,
+    status: 'CANCELLED',
+    currentQuestionIndex: 1,
+  };
+  assert.ok(compareSessionProgress(remoteCancelled, remoteCompleted) > 0);
+  assert.equal(
+    reconcileMultiplayerSession(remoteCompleted, remoteCancelled).status,
+    'CANCELLED'
+  );
 });
+
+test('multiplayer audit regressions: server-side duplicate block, penalty score merge, playable round cap, Unicode scramble, max score, and option shuffle', () => {
+  // 1. Server-side duplicate rejection via lastSubmittedQuestionIndex even when client ledger is empty (refresh/re-enter)
+  const q1 = PresetGameSessions.getPresetQuestions('TRIVIA_CHALLENGE', 'EN')[0];
+  const session: QuizSession = {
+    id: 'quiz_audit_1',
+    hostId: 'host-1',
+    hostName: 'Admin',
+    fellowshipId: 'GIDEONITES',
+    roomPin: '554433',
+    titleEn: 'Audit Test',
+    gameType: 'TRIVIA_CHALLENGE',
+    status: 'ACTIVE',
+    scheduledStartTime: 0,
+    timeLimitPerQuestionSeconds: 20,
+    leaderboardDurationSeconds: 8,
+    currentQuestionIndex: 0,
+    totalQuestions: 5, // Intentionally greater than questions.length (1)
+    currentSubstate: 'QUESTION_OPEN',
+    currentQuestionDeadline: 200_000,
+    leaderboardDeadline: 0,
+    baseScorePerQuestion: 100,
+    speedBonusEnabled: true,
+    maxSpeedBonus: 50,
+    penaltyForIncorrect: true,
+    questionsJson: JSON.stringify([q1]),
+    participantsJson: '[]',
+    participantCount: 1,
+    createdAt: 100_000,
+  };
+
+  const alreadySubmittedParticipant: MultiplayerParticipant = {
+    id: 'u1',
+    userId: 'u1',
+    userName: 'Ada',
+    userRole: 'YOUTH_MEMBER',
+    joinedAt: 100_000,
+    joinedAtQuestionIndex: 0,
+    currentScore: 120,
+    lastQuestionPoints: 120,
+    lastAnswerTimestamp: 190_000,
+    answeredQuestionsCount: 1,
+    lastSubmittedQuestionIndex: 0,
+  };
+
+  const dupAfterReload = evaluateMultiplayerAnswerSubmission({
+    session,
+    question: q1,
+    questionIndex: 0,
+    participant: alreadySubmittedParticipant,
+    submittedAnswer: q1.correctAnswer,
+    submissionTimeMs: 191_000,
+    alreadyAnsweredLedger: new Set(), // Empty after page reload
+  });
+  assert.equal(dupAfterReload.status, 'DuplicateRejected');
+
+  // 2. mergeParticipantsJson preserves negative penalty (-20) on newer submission
+  const penalized = mergeParticipantsJson(JSON.stringify([alreadySubmittedParticipant]), [
+    {
+      ...alreadySubmittedParticipant,
+      currentScore: 100, // 120 - 20 penalty
+      lastQuestionPoints: -20,
+      lastAnswerTimestamp: 220_000,
+      answeredQuestionsCount: 2,
+      lastSubmittedQuestionIndex: 1,
+      lastSubmittedCorrect: false,
+      lastSubmittedLate: false,
+    },
+  ]);
+  assert.equal(penalized.mergedList[0].currentScore, 100);
+  assert.equal(penalized.mergedList[0].lastSubmittedQuestionIndex, 1);
+
+  // 3. Playable question cap prevents repeating last round when totalQuestions > questions.length
+  assert.equal(getPlayableQuestionCount(session, [q1]), 1);
+  const endTransition = computeNextSessionState({
+    session: {
+      ...session,
+      currentSubstate: 'LEADERBOARD',
+      currentQuestionIndex: 0,
+      leaderboardDeadline: 210_000,
+    },
+    questions: [q1],
+    nowMs: 210_000,
+    isHostDevice: true,
+  });
+  assert.equal(endTransition.changed, true);
+  assert.equal(endTransition.nextStatus, 'COMPLETED');
+
+  // 4. Unicode / Yorùbá / Igbo / Hausa diacritics & curly quotes in Scripture Scramble
+  const yorubaVerse = '“Ọlọ́run ni olùṣọ́ àgùntàn mi — n kì yóò ṣe aláìní!”';
+  const yorubaTiles = scrambleVerse(yorubaVerse, () => 0.99);
+  assert.equal(yorubaTiles.includes('Ọlọ́run'), true);
+  assert.equal(yorubaTiles.some((t) => t.includes('“') || t.includes('—')), false);
+  const yorubaQ: MultiplayerQuestion = {
+    id: 'q-yo',
+    gameType: 'SCRIPTURE_SCRAMBLE',
+    prompt: 'Reconstruct',
+    options: [],
+    correctAnswer: yorubaVerse,
+    clues: [],
+    scrambledWords: yorubaTiles,
+    scriptureReference: 'Psalm 23:1',
+    translation: 'YCB',
+    timerSeconds: 30,
+    points: 100,
+    explanation: '',
+  };
+  assert.equal(
+    isMultiplayerAnswerCorrect(yorubaQ, 'Ọlọ́run ni olùṣọ́ àgùntàn mi n kì yóò ṣe aláìní'),
+    true
+  );
+  assert.equal(isMultiplayerAnswerCorrect(yorubaQ, 'Ọlọ́run ni'), false);
+
+  // 5. Max possible score accounts for WHO_AM_I 150% clue multiplier + speed bonus
+  const waiQuestions = PresetGameSessions.getPresetQuestions('WHO_AM_I', 'EN').slice(0, 2);
+  const maxPossible = computeMultiplayerMaxPossibleScore(
+    {
+      baseScorePerQuestion: 100,
+      speedBonusEnabled: true,
+      maxSpeedBonus: 50,
+      totalQuestions: 2,
+    },
+    waiQuestions
+  );
+  // Each preset WHO_AM_I question has points: 150 -> floor(150 * 1.5) + 50 = 275 * 2 = 550
+  assert.equal(maxPossible, 550);
+
+  // 6. Clean word-boundary truncation & option shuffling
+  const truncated = truncateAtWordBoundary(
+    'Trust in the LORD with all thine heart and lean not unto thine own understanding',
+    35
+  );
+  assert.ok(truncated.length <= 35);
+  assert.equal(truncated.endsWith('…'), true);
+  assert.equal(truncated.includes('hea…'), false);
+
+  const shuffled = shuffleOptionsWithCorrectIndex(['Correct', 'Wrong 1', 'Wrong 2', 'Wrong 3'], 0, () => 0.1);
+  assert.equal(shuffled.options[shuffled.correctIndex], 'Correct');
+  assert.equal(shuffled.options.length, 4);
+  assert.notEqual(shuffled.correctIndex, 0);
+});
+
 

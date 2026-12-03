@@ -23,6 +23,8 @@ import {
   getGameTypeDefaultTimer,
   parseMultiplayerQuestions,
   scrambleVerse,
+  shuffleOptionsWithCorrectIndex,
+  truncateAtWordBoundary,
 } from '../../utils/gamesLogic';
 import { BiblePickerModal } from '../BiblePickerModal';
 import {
@@ -224,17 +226,22 @@ export const CreateMultiplayerGameModal: React.FC<
     }
 
     if (gameType === 'TRIVIA_CHALLENGE') {
-      const newQ: MultiplayerQuestion = {
-        id: `mq_db_${Date.now()}`,
-        gameType: 'TRIVIA_CHALLENGE',
-        prompt: `What is the core declaration of ${verse.reference}?`,
-        options: [
-          verse.text.slice(0, 75),
+      const answerSnippet = truncateAtWordBoundary(verse.text, 85);
+      const shuffled = shuffleOptionsWithCorrectIndex(
+        [
+          answerSnippet,
           'The race is solely to the swift',
           'Walk only by human understanding',
           'Keep silent in the day of battle',
         ],
-        correctAnswer: verse.text.slice(0, 75),
+        0
+      );
+      const newQ: MultiplayerQuestion = {
+        id: `mq_db_${Date.now()}`,
+        gameType: 'TRIVIA_CHALLENGE',
+        prompt: `What is the core declaration of ${verse.reference}?`,
+        options: shuffled.options,
+        correctAnswer: answerSnippet,
         clues: [],
         scrambledWords: [],
         scriptureReference: verse.reference,
@@ -293,6 +300,7 @@ export const CreateMultiplayerGameModal: React.FC<
         baseScorePerQuestion: baseScore,
         speedBonusEnabled,
         maxSpeedBonus: 50,
+        penaltyForIncorrect: initialDraftSession?.penaltyForIncorrect === true,
         questions,
       });
       onSavedDraft?.(saved);
@@ -329,6 +337,7 @@ export const CreateMultiplayerGameModal: React.FC<
         baseScorePerQuestion: baseScore,
         speedBonusEnabled,
         maxSpeedBonus: 50,
+        penaltyForIncorrect: initialDraftSession?.penaltyForIncorrect === true,
         questions,
       });
       if (delayMinutes === 0) {
@@ -522,7 +531,12 @@ export const CreateMultiplayerGameModal: React.FC<
                     <button
                       key={sec}
                       type="button"
-                      onClick={() => setTimerSeconds(sec)}
+                      onClick={() => {
+                        setTimerSeconds(sec);
+                        setQuestions((prev) =>
+                          prev.map((q) => ({ ...q, timerSeconds: sec }))
+                        );
+                      }}
                       className={`min-h-[36px] px-3 rounded-xl text-xs font-bold border touch-manipulation ${
                         timerSeconds === sec
                           ? 'bg-[#0F172A] dark:bg-[#F59E0B] text-white dark:text-[#0F172A] border-transparent'
@@ -544,7 +558,12 @@ export const CreateMultiplayerGameModal: React.FC<
                     <button
                       key={pts}
                       type="button"
-                      onClick={() => setBaseScore(pts)}
+                      onClick={() => {
+                        setBaseScore(pts);
+                        setQuestions((prev) =>
+                          prev.map((q) => ({ ...q, points: pts }))
+                        );
+                      }}
                       className={`min-h-[36px] px-3 rounded-xl text-xs font-bold border touch-manipulation ${
                         baseScore === pts
                           ? 'bg-[#F59E0B] text-[#0F172A] border-[#F59E0B]'
@@ -614,7 +633,13 @@ export const CreateMultiplayerGameModal: React.FC<
                   <button
                     type="button"
                     onClick={() => {
-                      setQuestions(PresetGameSessions.getPresetQuestions(gameType, language));
+                      setQuestions(
+                        PresetGameSessions.getPresetQuestions(gameType, language).map((q) => ({
+                          ...q,
+                          timerSeconds,
+                          points: baseScore,
+                        }))
+                      );
                       setHasCustomEdits(false);
                     }}
                     className="min-h-[36px] px-3 rounded-xl bg-[#F1F5F9] dark:bg-[#1F2937] text-[#0F172A] dark:text-white text-xs font-bold inline-flex items-center gap-1"
