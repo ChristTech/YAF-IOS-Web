@@ -69,7 +69,7 @@ export const AnnouncementsModal: React.FC<AnnouncementsModalProps> = ({
 
   if (!isOpen) return null;
 
-  const isManager = canManageFellowship(account.role);
+  const isManager = canManageFellowship(account.role, account.status);
 
   const handlePublish = async (e: React.FormEvent) => {
     e.preventDefault();

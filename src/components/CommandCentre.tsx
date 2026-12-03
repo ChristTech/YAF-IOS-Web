@@ -45,7 +45,7 @@ import {
   getEventCategoryLabel,
   getProgrammeTitle,
   getRoleLabel,
-  isAdministratorRole,
+  isAdminAccount,
   isAnnouncementCategory,
   isPendingApprovalStatus,
   sumCompletedGiving,
@@ -92,7 +92,7 @@ export const CommandCentre: React.FC<CommandCentreProps> = ({
   attendanceRecords,
   auditLogs,
 }) => {
-  const isAdmin = isAdministratorRole(account.role);
+  const isAdmin = isAdminAccount(account);
   const displayName = getDisplayNameForAccount(account);
 
   const [tab, setTab] = useState<'kpis' | 'search' | 'audit'>('kpis');
@@ -118,6 +118,9 @@ export const CommandCentre: React.FC<CommandCentreProps> = ({
   const [showSmsDialog, setShowSmsDialog] = useState(false);
   const [showClearConfirm, setShowClearConfirm] = useState(false);
   const [clearingDb, setClearingDb] = useState(false);
+  const [deletingResourceId, setDeletingResourceId] = useState<string | null>(null);
+  const [processingExecId, setProcessingExecId] = useState<string | null>(null);
+  const [syncingChms, setSyncingChms] = useState(false);
 
   // Local dismissal for fallback seed items if deleted
   const [dismissedIds, setDismissedIds] = useState<Set<string>>(new Set());
@@ -240,7 +243,9 @@ export const CommandCentre: React.FC<CommandCentreProps> = ({
   }, [searchQuery, programmes, posts, visibleSpiritualResources, uploadedBibles, accounts]);
 
   const handleDeleteSpiritual = async (res: SpiritualResource) => {
+    if (deletingResourceId === res.id) return;
     setErrorFeedback(null);
+    setDeletingResourceId(res.id);
     try {
       if (audioSermonPlayer.getState().activeResourceId === res.id) {
         audioSermonPlayer.stop();
@@ -261,13 +266,17 @@ export const CommandCentre: React.FC<CommandCentreProps> = ({
       setStatusMessage(`'${res.title}' removed.`);
     } catch (err) {
       setErrorFeedback(formatActionErrorMessage(err, 'Unable to remove resource.'));
+    } finally {
+      setDeletingResourceId(null);
     }
   };
 
-  const handleExecDecision = async (exec: FellowshipAccount, decision: 'APPROVED' | 'SUSPENDED') => {
+  const handleExecDecision = async (exec: FellowshipAccount, decision: 'APPROVED' | 'DECLINED') => {
+    if (processingExecId === exec.id) return;
     setErrorFeedback(null);
+    setProcessingExecId(exec.id);
     try {
-      await setExecutiveAccountStatus(exec.id, decision);
+      await setExecutiveAccountStatus(exec.id, decision, exec.fullName);
       await logAuditTrail({
         actorName: displayName,
         actorRole: account.role,
@@ -284,6 +293,8 @@ export const CommandCentre: React.FC<CommandCentreProps> = ({
       );
     } catch (err) {
       setErrorFeedback(formatActionErrorMessage(err, 'Unable to update executive status.'));
+    } finally {
+      setProcessingExecId(null);
     }
   };
 
@@ -336,18 +347,27 @@ export const CommandCentre: React.FC<CommandCentreProps> = ({
   };
 
   const handleSyncChms = async () => {
-    await logAuditTrail({
-      actorName: displayName,
-      actorRole: account.role,
-      action: 'CHMS_SYNC',
-      actionType: 'CHMS_SYNC',
-      target: 'GIDEONITES_CHMS',
-      targetEntity: 'GIDEONITES_CHMS',
-      details: `${accounts.length} member records verified`,
-    });
-    setStatusMessage(
-      `ChMS synchronization completed (${accounts.length} member records verified).`
-    );
+    if (syncingChms) return;
+    setErrorFeedback(null);
+    setSyncingChms(true);
+    try {
+      await logAuditTrail({
+        actorName: displayName,
+        actorRole: account.role,
+        action: 'CHMS_SYNC',
+        actionType: 'CHMS_SYNC',
+        target: 'GIDEONITES_CHMS',
+        targetEntity: 'GIDEONITES_CHMS',
+        details: `${accounts.length} member records verified`,
+      });
+      setStatusMessage(
+        `ChMS synchronization completed (${accounts.length} member records verified).`
+      );
+    } catch (err) {
+      setErrorFeedback(formatActionErrorMessage(err, 'Unable to complete ChMS synchronization.'));
+    } finally {
+      setSyncingChms(false);
+    }
   };
 
   return (
@@ -642,9 +662,10 @@ export const CommandCentre: React.FC<CommandCentreProps> = ({
                         )}
                         <button
                           type="button"
+                          disabled={deletingResourceId === res.id}
                           aria-label={`Delete ${res.title}`}
                           onClick={() => handleDeleteSpiritual(res)}
-                          className="min-h-[36px] min-w-[36px] rounded-lg text-[#E11D48] hover:bg-[#FFF1F2] dark:hover:bg-[#9F1239]/25 flex items-center justify-center shrink-0"
+                          className="min-h-[36px] min-w-[36px] rounded-lg text-[#E11D48] hover:bg-[#FFF1F2] dark:hover:bg-[#9F1239]/25 flex items-center justify-center shrink-0 disabled:opacity-50"
                         >
                           <Trash2 className="w-4 h-4" />
                         </button>
@@ -688,19 +709,23 @@ export const CommandCentre: React.FC<CommandCentreProps> = ({
                       <div className="flex gap-2">
                         <button
                           type="button"
-                          onClick={() => handleExecDecision(exec, 'SUSPENDED')}
-                          className="min-h-[38px] px-3.5 rounded-lg border border-[#E11D48] text-[#E11D48] text-xs font-bold inline-flex items-center gap-1"
+                          disabled={processingExecId === exec.id}
+                          aria-label={`Decline ${exec.fullName}`}
+                          onClick={() => handleExecDecision(exec, 'DECLINED')}
+                          className="min-h-[38px] px-3.5 rounded-lg border border-[#E11D48] text-[#E11D48] text-xs font-bold inline-flex items-center gap-1 disabled:opacity-50"
                         >
                           <X className="w-3.5 h-3.5" />
-                          <span>Decline</span>
+                          <span>{processingExecId === exec.id ? 'Working...' : 'Decline'}</span>
                         </button>
                         <button
                           type="button"
+                          disabled={processingExecId === exec.id}
+                          aria-label={`Approve ${exec.fullName}`}
                           onClick={() => handleExecDecision(exec, 'APPROVED')}
-                          className="min-h-[38px] px-3.5 rounded-lg bg-[#10B981] text-white text-xs font-bold inline-flex items-center gap-1"
+                          className="min-h-[38px] px-3.5 rounded-lg bg-[#10B981] text-white text-xs font-bold inline-flex items-center gap-1 disabled:opacity-50"
                         >
                           <Check className="w-3.5 h-3.5" />
-                          <span>Approve</span>
+                          <span>{processingExecId === exec.id ? 'Working...' : 'Approve'}</span>
                         </button>
                       </div>
                     </div>
@@ -931,11 +956,12 @@ export const CommandCentre: React.FC<CommandCentreProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <button
                 type="button"
+                disabled={syncingChms}
                 onClick={handleSyncChms}
-                className="min-h-[44px] px-4 rounded-xl bg-[#1E293B] hover:bg-[#334155] border border-[#334155] text-white text-xs font-bold flex items-center justify-center gap-2"
+                className="min-h-[44px] px-4 rounded-xl bg-[#1E293B] hover:bg-[#334155] border border-[#334155] text-white text-xs font-bold flex items-center justify-center gap-2 disabled:opacity-60"
               >
                 <Database className="w-4 h-4 text-[#10B981]" />
-                <span>Sync ChMS</span>
+                <span>{syncingChms ? 'Syncing ChMS...' : 'Sync ChMS'}</span>
               </button>
               <button
                 type="button"

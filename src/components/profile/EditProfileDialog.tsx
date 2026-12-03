@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Camera, Trash2, X } from 'lucide-react';
 import { UserAvatar } from '../ChurchLogoBadge';
 import { ALL_DEPARTMENT_TYPES } from '../../data/bibleData';
@@ -6,8 +6,9 @@ import { updateAccountProfile } from '../../services/fellowshipService';
 import { compressAvatarImageFile } from '../../utils/documentParser';
 import {
   formatActionErrorMessage,
-  isAdministratorRole,
+  isAdminAccount,
   normalizeDepartmentType,
+  resolveAccountAvatarUri,
 } from '../../utils/fellowshipLogic';
 import type { FellowshipAccount } from '../../types/fellowship';
 
@@ -26,7 +27,7 @@ export const EditProfileDialog: React.FC<EditProfileDialogProps> = ({
   onSaved,
   onToast,
 }) => {
-  const isAdmin = isAdministratorRole(account.role);
+  const isAdmin = isAdminAccount(account);
   const isLockedAdminName =
     account.id === 'user-admin-01' || account.email?.trim().toLowerCase() === 'admin@youthalive.org';
 
@@ -36,20 +37,31 @@ export const EditProfileDialog: React.FC<EditProfileDialogProps> = ({
     normalizeDepartmentType(account.department)
   );
   const [address, setAddress] = useState(account.address || '');
-  const [photoUri, setPhotoUri] = useState<string>(
-    account.profilePhotoUri || account.avatarUrl || ''
-  );
+  const [photoUri, setPhotoUri] = useState<string>(resolveAccountAvatarUri(account));
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const wasOpenRef = useRef(false);
+  const lastAccountIdRef = useRef<string>(account.id);
 
+  // Hydrate form fields only when the modal opens or switches to a different account,
+  // so background live account snapshots never wipe unsaved user edits.
   useEffect(() => {
-    if (isOpen) {
+    const opening = isOpen && !wasOpenRef.current;
+    const switchedAccount = isOpen && lastAccountIdRef.current !== account.id;
+    wasOpenRef.current = isOpen;
+    lastAccountIdRef.current = account.id;
+
+    if (opening || switchedAccount) {
       setFullName(isAdmin ? 'Admin' : account.fullName);
       setPhone(account.phone || account.phoneNumber || '');
       setDepartment(normalizeDepartmentType(account.department));
       setAddress(account.address || '');
-      setPhotoUri(account.profilePhotoUri || account.avatarUrl || '');
+      setPhotoUri(resolveAccountAvatarUri(account));
       setErrorMsg(null);
+      if (photoInputRef.current) {
+        photoInputRef.current.value = '';
+      }
     }
   }, [isOpen, account, isAdmin]);
 
@@ -57,7 +69,12 @@ export const EditProfileDialog: React.FC<EditProfileDialogProps> = ({
 
   const handleSelectPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+    if (file.type && !file.type.startsWith('image/')) {
+      setErrorMsg('Please select a valid image file (JPG, PNG, or WebP).');
+      return;
+    }
     setErrorMsg(null);
     try {
       const compressed = await compressAvatarImageFile(file, 280, 88_000);
@@ -66,6 +83,13 @@ export const EditProfileDialog: React.FC<EditProfileDialogProps> = ({
       setErrorMsg(
         err instanceof Error ? err.message : 'Unable to process selected image.'
       );
+    }
+  };
+
+  const handleRemovePhoto = () => {
+    setPhotoUri('');
+    if (photoInputRef.current) {
+      photoInputRef.current.value = '';
     }
   };
 
@@ -163,12 +187,18 @@ export const EditProfileDialog: React.FC<EditProfileDialogProps> = ({
                   ? 'Change Picture'
                   : 'Attach Picture'}
               </span>
-              <input type="file" accept="image/*" onChange={handleSelectPhoto} className="hidden" />
+              <input
+                ref={photoInputRef}
+                type="file"
+                accept="image/*"
+                onChange={handleSelectPhoto}
+                className="hidden"
+              />
             </label>
             {photoUri && (
               <button
                 type="button"
-                onClick={() => setPhotoUri('')}
+                onClick={handleRemovePhoto}
                 className="min-h-[40px] px-3 rounded-xl border border-[#E11D48]/50 text-[#E11D48] text-xs font-bold inline-flex items-center gap-1"
               >
                 <Trash2 className="w-3.5 h-3.5" />

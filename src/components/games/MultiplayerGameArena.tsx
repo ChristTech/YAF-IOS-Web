@@ -119,7 +119,7 @@ export const MultiplayerGameArena: React.FC<MultiplayerGameArenaProps> = ({
 
   const myUserId = account.userId || account.id;
   const displayName = getDisplayNameForAccount(account);
-  const isLeadership = isGamesLeadership(account.role);
+  const isLeadership = isGamesLeadership(account.role, account.status);
   const isGuest = isGamesGuest(account.role);
 
   const isHostDevice =

@@ -24,12 +24,12 @@ import {
   upgradeGuestToMember,
 } from '../services/fellowshipService';
 import {
-  canManageFellowship,
+  canAccountManageFellowship,
   formatActionErrorMessage,
   getDepartmentDisplayName,
   getDisplayNameForAccount,
   getRoleLabel,
-  isAdministratorRole,
+  isAdminAccount,
   isPendingApprovalStatus,
 } from '../utils/fellowshipLogic';
 import type { TranslationStrings } from '../data/translations';
@@ -77,14 +77,21 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
   onSignedOut,
   onAccountUpdated,
 }) => {
-  const isManager = canManageFellowship(account.role);
-  const isAdmin = account.id === 'user-admin-01' || isAdministratorRole(account.role);
+  const isManager = canAccountManageFellowship(account);
+  const isAdmin = isAdminAccount(account);
   const isGuest = String(account.role || '').toUpperCase() === 'GUEST';
+  const isPendingExecutive =
+    !isAdmin &&
+    (String(account.role || '').toUpperCase().includes('EXECUTIVE') ||
+      String(account.role || '').toUpperCase() === 'EXCO') &&
+    isPendingApprovalStatus(account.status);
   const displayName = getDisplayNameForAccount(account);
 
   const [subTab, setSubTab] = useState<'profile' | 'giving' | 'command'>('profile');
   const [showEditModal, setShowEditModal] = useState(false);
   const [upgradingGuest, setUpgradingGuest] = useState(false);
+  const [processingExecId, setProcessingExecId] = useState<string | null>(null);
+  const [signingOut, setSigningOut] = useState(false);
   const [profileError, setProfileError] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -150,11 +157,13 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
 
   const handleExecutiveApproval = async (
     exec: FellowshipAccount,
-    decision: 'APPROVED' | 'SUSPENDED'
+    decision: 'APPROVED' | 'DECLINED'
   ) => {
+    if (processingExecId === exec.id) return;
     setProfileError(null);
+    setProcessingExecId(exec.id);
     try {
-      await setExecutiveAccountStatus(exec.id, decision);
+      await setExecutiveAccountStatus(exec.id, decision, exec.fullName);
       await logAuditTrail({
         actorName: displayName,
         actorRole: account.role,
@@ -166,26 +175,34 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
       });
       showToast(
         decision === 'APPROVED'
-          ? 'Executive registration approved by Admin.'
-          : 'Executive registration declined.'
+          ? `Executive registration approved for ${exec.fullName}.`
+          : `Executive registration declined for ${exec.fullName}.`
       );
     } catch (err) {
       setProfileError(formatActionErrorMessage(err, 'Unable to update executive registration.'));
+    } finally {
+      setProcessingExecId(null);
     }
   };
 
   const handleSignOut = async () => {
-    await logAuditTrail({
-      actorName: displayName,
-      actorRole: account.role,
-      action: 'USER_LOGOUT',
-      actionType: 'USER_LOGOUT',
-      target: account.email,
-      targetEntity: account.id,
-      details: `${displayName} signed out`,
-    }).catch(() => {});
-    await signOutAccount();
-    onSignedOut();
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      void logAuditTrail({
+        actorName: displayName,
+        actorRole: account.role,
+        action: 'USER_LOGOUT',
+        actionType: 'USER_LOGOUT',
+        target: account.email,
+        targetEntity: account.id,
+        details: `${displayName} signed out`,
+      }).catch(() => {});
+      await signOutAccount();
+      onSignedOut();
+    } finally {
+      setSigningOut(false);
+    }
   };
 
   const getRoleBadgeClasses = () => {
@@ -326,14 +343,30 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
               </button>
               <button
                 type="button"
+                disabled={signingOut}
                 onClick={handleSignOut}
-                className="min-h-[44px] px-4 rounded-xl bg-[#E11D48] hover:bg-[#9F1239] text-white text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2"
+                className="min-h-[44px] px-4 rounded-xl bg-[#E11D48] hover:bg-[#9F1239] disabled:opacity-60 text-white text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2"
               >
                 <LogOut className="w-4 h-4" />
-                <span>{labels.signOut || 'Sign Out'}</span>
+                <span>{signingOut ? 'Signing Out...' : labels.signOut || 'Sign Out'}</span>
               </button>
             </div>
           </section>
+
+          {/* Pending Youth Executive Approval Notice */}
+          {isPendingExecutive && (
+            <section
+              role="status"
+              className="rounded-2xl bg-[#FFFBEB] dark:bg-[#F59E0B]/10 border border-[#F59E0B]/60 p-4 space-y-1.5"
+            >
+              <p className="text-xs sm:text-sm font-extrabold text-[#92400E] dark:text-[#FDE68A]">
+                Youth Executive Approval Pending
+              </p>
+              <p className="text-xs text-[#78350F] dark:text-[#FEF3C7] leading-relaxed">
+                Your Youth Executive registration is awaiting Administrator review. You can use all member features right away; the Command Centre and leadership tools will unlock automatically once approved.
+              </p>
+            </section>
+          )}
 
           {/* 2. Guest Membership Upgrade Card (GUEST ONLY) */}
           {isGuest && (
@@ -467,20 +500,23 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
                       <div className="flex items-center gap-2 shrink-0">
                         <button
                           type="button"
+                          disabled={processingExecId === exec.id}
                           aria-label={`Decline ${exec.fullName}`}
-                          onClick={() => handleExecutiveApproval(exec, 'SUSPENDED')}
-                          className="min-h-[38px] px-3 rounded-lg border border-[#E11D48] text-[#E11D48] hover:bg-[#FFF1F2] dark:hover:bg-[#9F1239]/25 text-xs font-bold inline-flex items-center gap-1"
+                          onClick={() => handleExecutiveApproval(exec, 'DECLINED')}
+                          className="min-h-[38px] px-3 rounded-lg border border-[#E11D48] text-[#E11D48] hover:bg-[#FFF1F2] dark:hover:bg-[#9F1239]/25 text-xs font-bold inline-flex items-center gap-1 disabled:opacity-50"
                         >
                           <X className="w-4 h-4" />
-                          <span>Decline</span>
+                          <span>{processingExecId === exec.id ? 'Working...' : 'Decline'}</span>
                         </button>
                         <button
                           type="button"
+                          disabled={processingExecId === exec.id}
+                          aria-label={`Approve ${exec.fullName}`}
                           onClick={() => handleExecutiveApproval(exec, 'APPROVED')}
-                          className="min-h-[38px] px-3.5 rounded-lg bg-[#10B981] hover:bg-[#059669] text-white text-xs font-bold inline-flex items-center gap-1"
+                          className="min-h-[38px] px-3.5 rounded-lg bg-[#10B981] hover:bg-[#059669] text-white text-xs font-bold inline-flex items-center gap-1 disabled:opacity-50"
                         >
                           <Check className="w-4 h-4" />
-                          <span>Approve</span>
+                          <span>{processingExecId === exec.id ? 'Working...' : 'Approve'}</span>
                         </button>
                       </div>
                     </div>

@@ -132,7 +132,7 @@ export const SpiritualTab: React.FC<SpiritualTabProps> = ({
     audioSermonPlayer.getState()
   );
 
-  const isLeadership = canManageFellowship(account.role);
+  const isLeadership = canManageFellowship(account.role, account.status);
 
   useEffect(() => {
     setLocalBookmarkIds(readLocalBookmarkIds(resolvedUserId));

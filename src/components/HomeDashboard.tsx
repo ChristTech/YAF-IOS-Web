@@ -103,7 +103,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
 
   const isAdmin = account.id === 'user-admin-01' || account.role === 'ADMINISTRATOR';
   const isGuest = (account.role || '').toUpperCase() === 'GUEST';
-  const isManager = canManageFellowship(account.role);
+  const isManager = canManageFellowship(account.role, account.status);
   const displayName = getDisplayNameForAccount(account);
   const resolvedUserId = account.userId || account.id;
   const greetingName = isAdmin ? 'Admin' : account.fullName || 'Kingdom Giant';

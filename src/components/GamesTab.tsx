@@ -121,7 +121,7 @@ export const GamesTab: React.FC<GamesTabProps> = ({
   language,
 }) => {
   const isAdmin = isGamesAdmin(account.role);
-  const isLeadership = isGamesLeadership(account.role);
+  const isLeadership = isGamesLeadership(account.role, account.status);
   const isGuest = isGamesGuest(account.role);
   const displayName = getDisplayNameForAccount(account);
   const bannerMeta = useMemo(() => getGamesHeaderBannerMeta(account.role), [account.role]);

@@ -25,12 +25,14 @@ import {
   submitWeeklyReport,
 } from '../../services/fellowshipService';
 import {
+  canAccountManageFellowship,
   formatActionErrorMessage,
   formatShortDateTime,
   generateQrPassCode,
   getAttendanceTotalCount,
   getDepartmentDisplayName,
   getDisplayNameForAccount,
+  isAdminAccount,
   normalizeDepartmentType,
 } from '../../utils/fellowshipLogic';
 import type { TranslationStrings } from '../../data/translations';
@@ -105,9 +107,9 @@ export const UnitsWorkspace: React.FC<UnitsWorkspaceProps> = ({
   const [innerTab, setInnerTab] = useState<UnitsInnerTab>('units');
 
   const upperRole = (account.role || '').toUpperCase();
-  const isAdmin = upperRole === 'ADMINISTRATOR' || account.id === 'user-admin-01';
-  const isExecutive = upperRole.includes('EXECUTIVE') || upperRole === 'EXCO';
-  const isLeadership = isAdmin || isExecutive;
+  const isAdmin = isAdminAccount(account);
+  const isLeadership = canAccountManageFellowship(account);
+  const isExecutive = isLeadership && !isAdmin;
   const isGuest = upperRole === 'GUEST';
   const displayName = getDisplayNameForAccount(account);
   const currentUserId = account.userId || account.id;

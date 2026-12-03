@@ -36,7 +36,7 @@ export const BibleExplorerView: React.FC<BibleExplorerViewProps> = ({
   onOpenBibleUpload,
   onOpenUploadedBible,
 }) => {
-  const isLeadership = canManageFellowship(account.role);
+  const isLeadership = canManageFellowship(account.role, account.status);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [filterByActiveLanguage, setFilterByActiveLanguage] = useState(true);

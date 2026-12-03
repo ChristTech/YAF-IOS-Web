@@ -43,7 +43,7 @@ export const CommunityTab: React.FC<CommunityTabProps> = ({
   const [forumInnerTab, setForumInnerTab] = useState<'youth_forum' | 'executive_contact'>('youth_forum');
   const [communityError, setCommunityError] = useState<string | null>(null);
 
-  const isLeadership = canManageFellowship(account.role);
+  const isLeadership = canManageFellowship(account.role, account.status);
 
   const flaggedPostsCount = useMemo(() => {
     const active = filterAndSortForumPosts(posts, {

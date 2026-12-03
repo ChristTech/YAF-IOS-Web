@@ -43,9 +43,20 @@ export function isGamesExecutive(role?: string | null): boolean {
   return normalizeGamesRole(role) === 'YOUTH_EXECUTIVE';
 }
 
-export function isGamesLeadership(role?: string | null): boolean {
+export function isGamesLeadership(role?: string | null, status?: string | null): boolean {
   const norm = normalizeGamesRole(role);
-  return norm === 'ADMINISTRATOR' || norm === 'YOUTH_EXECUTIVE';
+  const cleanStatus = (status || '').trim().toUpperCase();
+  if (cleanStatus === 'DECLINED' || cleanStatus === 'SUSPENDED' || cleanStatus === 'PURGED') {
+    return false;
+  }
+  if (norm === 'ADMINISTRATOR') {
+    return true;
+  }
+  if (norm === 'YOUTH_EXECUTIVE') {
+    if (!cleanStatus) return true;
+    return cleanStatus === 'APPROVED' || cleanStatus === 'ACTIVE';
+  }
+  return false;
 }
 
 export function isGamesGuest(role?: string | null): boolean {

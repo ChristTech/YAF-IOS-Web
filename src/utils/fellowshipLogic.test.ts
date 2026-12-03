@@ -16,10 +16,12 @@ import {
   buildRosterCsv,
   buildWhatsAppChatUrl,
   calculateRegistrationProgress,
+  canAccountManageFellowship,
   canManageFellowship,
   chunkStringForFirestore,
   classifyFirestoreConnectionCheckError,
   computeProgrammeEndDateMillis,
+  doesGivingRecordBelongToAccount,
   endOfDayMillis,
   estimatePayloadBytes,
   extractScriptureOfTheDay,
@@ -40,6 +42,8 @@ import {
   getDepartmentDisplayName,
   getDisplayNameForAccount,
   getRoleLabel,
+  isAdminAccount,
+  isBlockedAccountStatus,
   isClientOfflineFirestoreError,
   isEventDatePassed,
   isForumPostExpired,
@@ -55,6 +59,7 @@ import {
   normalizeLanguageForFirestore,
   parseJsonArray,
   parseLineOrJsonBibleVerses,
+  resolveAccountAvatarUri,
   resolveMigratedAccountAddress,
   sanitizeChurchBrandText,
   scrambleWord,
@@ -880,5 +885,119 @@ test('Firebase config validation and client-offline connection classification be
     /offline or on an unstable network/i
   );
 });
+
+test('profile RBAC blocks pending/declined/suspended executives and unifies admin checks', () => {
+  assert.equal(canManageFellowship('YOUTH_EXECUTIVE', 'APPROVED'), true);
+  assert.equal(canManageFellowship('YOUTH_EXECUTIVE', 'PENDING'), false);
+  assert.equal(canManageFellowship('YOUTH_EXECUTIVE', 'DECLINED'), false);
+  assert.equal(canManageFellowship('YOUTH_EXECUTIVE', 'SUSPENDED'), false);
+  assert.equal(canManageFellowship('ADMINISTRATOR', 'APPROVED'), true);
+  assert.equal(canManageFellowship('ADMINISTRATOR', 'SUSPENDED'), false);
+
+  assert.equal(isBlockedAccountStatus('DECLINED'), true);
+  assert.equal(isBlockedAccountStatus('SUSPENDED'), true);
+  assert.equal(isBlockedAccountStatus('PURGED'), true);
+  assert.equal(isBlockedAccountStatus('PENDING'), false);
+  assert.equal(isBlockedAccountStatus('APPROVED'), false);
+
+  assert.equal(
+    isAdminAccount({ id: 'user-admin-01', role: 'YOUTH_MEMBER' }),
+    true
+  );
+  assert.equal(
+    canAccountManageFellowship({
+      id: 'exec-1',
+      role: 'YOUTH_EXECUTIVE',
+      status: 'PENDING',
+    }),
+    false
+  );
+  assert.equal(
+    canAccountManageFellowship({
+      id: 'exec-2',
+      role: 'YOUTH_EXECUTIVE',
+      status: 'APPROVED',
+    }),
+    true
+  );
+});
+
+test('resolveAccountAvatarUri respects explicitly cleared profilePhotoUri over stale avatarUrl', () => {
+  assert.equal(
+    resolveAccountAvatarUri({
+      profilePhotoUri: '',
+      avatarUrl: 'https://lh3.googleusercontent.com/stale.jpg',
+    }),
+    ''
+  );
+  assert.equal(
+    resolveAccountAvatarUri({
+      profilePhotoUri: undefined,
+      avatarUrl: 'https://lh3.googleusercontent.com/google.jpg',
+    }),
+    'https://lh3.googleusercontent.com/google.jpg'
+  );
+  assert.equal(
+    resolveAccountAvatarUri({
+      profilePhotoUri: 'data:image/jpeg;base64,abc',
+      avatarUrl: 'https://lh3.googleusercontent.com/old.jpg',
+    }),
+    'data:image/jpeg;base64,abc'
+  );
+});
+
+test('giving helpers match both account.id and account.userId and CSV escapes formula prefixes', () => {
+  const account = { id: 'doc-123', userId: 'uid-firebase-999' };
+  const records: GivingRecord[] = [
+    {
+      id: 'g1',
+      fellowshipId: 'GIDEONITES',
+      userId: 'doc-123',
+      donorName: 'Grace',
+      category: 'TITHE',
+      amountNgn: 10000,
+      referenceNote: 'Monthly tithe',
+      status: 'COMPLETED',
+      createdAt: 1000,
+    },
+    {
+      id: 'g2',
+      fellowshipId: 'GIDEONITES',
+      userId: 'uid-firebase-999',
+      donorName: 'Grace',
+      category: 'OFFERING',
+      amountNgn: 2500,
+      referenceNote: 'Sunday offering',
+      status: 'VERIFIED',
+      createdAt: 2000,
+    },
+    {
+      id: 'g3',
+      fellowshipId: 'GIDEONITES',
+      userId: 'other-user',
+      donorName: 'Daniel',
+      category: 'TITHE',
+      amountNgn: 5000,
+      referenceNote: 'Tithe',
+      status: 'COMPLETED',
+      createdAt: 3000,
+    },
+  ];
+
+  assert.equal(doesGivingRecordBelongToAccount(records[0], account), true);
+  assert.equal(doesGivingRecordBelongToAccount(records[1], account), true);
+  assert.equal(doesGivingRecordBelongToAccount(records[2], account), false);
+  assert.equal(sumCompletedGiving(records, [account.id, account.userId]), 12500);
+
+  const csv = buildCsvContent(
+    ['Name', 'Amount', 'Phone', 'Notes'],
+    [['=HYPERLINK("http://evil")', 5000, '+2348011223344', '+cmd|calc']]
+  );
+  assert.equal(
+    csv,
+    'Name,Amount,Phone,Notes\n"\'=HYPERLINK(""http://evil"")",5000,+2348011223344,\'+cmd|calc'
+  );
+});
+
 
 

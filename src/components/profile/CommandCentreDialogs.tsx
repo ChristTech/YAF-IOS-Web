@@ -907,7 +907,7 @@ export const SmsBroadcastDialog: React.FC<SmsBroadcastDialogProps> = ({
           type: 'ANNOUNCEMENT',
           targetRole: 'ALL',
         },
-        true
+        false
       );
       await logAuditTrail({
         actorName: displayName,

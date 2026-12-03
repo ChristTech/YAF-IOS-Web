@@ -1,4 +1,5 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
+import { isAdminAccount, resolveAccountAvatarUri } from '../utils/fellowshipLogic';
 import type { FellowshipAccount } from '../types/fellowship';
 
 export const CHURCH_LOGO_PATH = '/assets/aistudio/image_fe132291.png';
@@ -38,15 +39,21 @@ interface UserAvatarProps {
 }
 
 export const UserAvatar: React.FC<UserAvatarProps> = ({ account, size = 40, className = '' }) => {
-  const isAdmin = account.id === 'user-admin-01' || account.role === 'ADMINISTRATOR';
-  const photoUri = account.profilePhotoUri || account.avatarUrl;
+  const isAdmin = isAdminAccount(account);
+  const photoUri = resolveAccountAvatarUri(account);
+  const [imgFailed, setImgFailed] = useState(false);
 
-  if (photoUri) {
+  useEffect(() => {
+    setImgFailed(false);
+  }, [photoUri]);
+
+  if (photoUri && !imgFailed) {
     return (
       <img
         src={photoUri}
         alt={account.fullName || (isAdmin ? 'Admin' : 'Member')}
         referrerPolicy="no-referrer"
+        onError={() => setImgFailed(true)}
         style={{ width: size, height: size }}
         className={`shrink-0 rounded-full object-cover border ${
           isAdmin ? 'border-[#F59E0B]' : 'border-[#E2E8F0] dark:border-[#374151]'

@@ -877,9 +877,32 @@ export function sumGivingRecords(records: GivingRecord[]): number {
   return records.reduce((sum, item) => sum + (Number(item.amount ?? item.amountNgn) || 0), 0);
 }
 
-export function sumCompletedGiving(records: GivingRecord[], userId?: string): number {
+export function doesGivingRecordBelongToAccount(
+  record: Pick<GivingRecord, 'userId'>,
+  account: Pick<FellowshipAccount, 'id' | 'userId'>
+): boolean {
+  const recUserId = (record.userId || '').trim();
+  if (!recUserId) return false;
+  const candidateIds = [account.id, account.userId]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .map((v) => v.trim());
+  return candidateIds.includes(recUserId);
+}
+
+export function sumCompletedGiving(
+  records: GivingRecord[],
+  userIdOrIds?: string | string[]
+): number {
+  const allowedIds = Array.isArray(userIdOrIds)
+    ? userIdOrIds
+        .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+        .map((v) => v.trim())
+    : typeof userIdOrIds === 'string' && userIdOrIds.trim().length > 0
+    ? [userIdOrIds.trim()]
+    : null;
+
   return records.reduce((sum, item) => {
-    if (userId && item.userId !== userId) return sum;
+    if (allowedIds && !allowedIds.includes((item.userId || '').trim())) return sum;
     const status = (item.status || '').toUpperCase();
     if (status === 'COMPLETED' || status === 'VERIFIED') {
       return sum + (Number(item.amount ?? item.amountNgn) || 0);
@@ -939,8 +962,15 @@ export function evaluateQuizAnswer(question: QuizQuestion, selectedIndex: number
 
 export function buildCsvContent(headers: string[], rows: (string | number | boolean)[][]): string {
   const escape = (val: string | number | boolean) => {
-    const str = String(val ?? '');
-    if (str.includes(',') || str.includes('"') || str.includes('\n')) {
+    let str = String(val ?? '');
+    if (
+      typeof val !== 'number' &&
+      typeof val !== 'boolean' &&
+      (/^[=@\t\r]/.test(str) || (/^[+-]/.test(str) && !/^[+-]\d+$/.test(str.trim())))
+    ) {
+      str = `'${str}`;
+    }
+    if (str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
       return `"${str.replace(/"/g, '""')}"`;
     }
     return str;
@@ -1116,13 +1146,44 @@ export function isPendingApprovalStatus(status?: string | null): boolean {
   return upper === 'PENDING_APPROVAL' || upper === 'PENDING';
 }
 
+export function isBlockedAccountStatus(status?: string | null): boolean {
+  const upper = (status || '').trim().toUpperCase();
+  return upper === 'DECLINED' || upper === 'SUSPENDED' || upper === 'PURGED';
+}
+
+export function isApprovedAccountStatus(status?: string | null): boolean {
+  const upper = (status || '').trim().toUpperCase();
+  return upper === 'APPROVED' || upper === 'ACTIVE';
+}
+
 export function isAdministratorRole(role?: string | null): boolean {
   const upper = (role || '').trim().toUpperCase();
   return upper === 'ADMINISTRATOR' || upper === 'ADMIN';
 }
 
+export function isAdminAccount(
+  account?: Pick<FellowshipAccount, 'id' | 'userId' | 'role'> | null
+): boolean {
+  if (!account) return false;
+  return (
+    account.id === 'user-admin-01' ||
+    account.userId === 'user-admin-01' ||
+    isAdministratorRole(account.role)
+  );
+}
+
+export function resolveAccountAvatarUri(
+  account?: Pick<FellowshipAccount, 'profilePhotoUri' | 'avatarUrl'> | null
+): string {
+  if (!account) return '';
+  if (typeof account.profilePhotoUri === 'string') {
+    return account.profilePhotoUri.trim();
+  }
+  return (account.avatarUrl || '').trim();
+}
+
 export function getDisplayNameForAccount(account: Pick<FellowshipAccount, 'id' | 'role' | 'fullName'>): string {
-  if (account.id === 'user-admin-01' || account.role === 'ADMINISTRATOR') {
+  if (account.id === 'user-admin-01' || isAdministratorRole(account.role)) {
     return 'Admin';
   }
   return account.fullName || 'Member';
@@ -1136,9 +1197,26 @@ export function getRoleLabel(role?: string | null): string {
   return 'Member';
 }
 
-export function canManageFellowship(role?: string | null): boolean {
+export function canManageFellowship(role?: string | null, status?: string | null): boolean {
   const upper = (role || '').toUpperCase();
-  return upper === 'ADMINISTRATOR' || upper === 'ADMIN' || upper.includes('EXECUTIVE') || upper === 'EXCO';
+  if (upper === 'ADMINISTRATOR' || upper === 'ADMIN') {
+    return !isBlockedAccountStatus(status);
+  }
+  if (upper.includes('EXECUTIVE') || upper === 'EXCO') {
+    const cleanStatus = (status || '').trim();
+    if (!cleanStatus) return true;
+    return isApprovedAccountStatus(cleanStatus);
+  }
+  return false;
+}
+
+export function canAccountManageFellowship(
+  account?: Pick<FellowshipAccount, 'id' | 'userId' | 'role' | 'status'> | null
+): boolean {
+  if (!account) return false;
+  if (isBlockedAccountStatus(account.status)) return false;
+  if (isAdminAccount(account)) return true;
+  return canManageFellowship(account.role, account.status);
 }
 
 export type FirestoreAccountRole = 'YOUTH_MEMBER' | 'YOUTH_EXECUTIVE' | 'GUEST' | 'ADMINISTRATOR';

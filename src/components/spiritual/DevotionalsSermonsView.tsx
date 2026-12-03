@@ -94,7 +94,7 @@ export const DevotionalsSermonsView: React.FC<DevotionalsSermonsViewProps> = ({
   const [filterChip, setFilterChip] = useState<SpiritualFilterChip>('ALL');
   const [revealMemory, setRevealMemory] = useState(true);
 
-  const isLeadership = canManageFellowship(account.role);
+  const isLeadership = canManageFellowship(account.role, account.status);
 
   const heroScripture = useMemo(() => {
     const extracted = extractDailyResources(scriptureDocs);

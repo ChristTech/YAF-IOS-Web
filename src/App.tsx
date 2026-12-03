@@ -39,6 +39,8 @@ import {
   extractScriptureOfTheDay,
   filterActiveAccounts,
   filterActiveProgrammes,
+  isBlockedAccountStatus,
+  resolveAccountAvatarUri,
   sortProgrammesAscending,
 } from './utils/fellowshipLogic';
 import {
@@ -193,11 +195,16 @@ export default function App() {
 
     const unsub = subscribeCollection<FellowshipAccount>(
       COLLECTIONS.ACCOUNTS,
-      (id, data) => ({
-        ...(data as unknown as FellowshipAccount),
-        id,
-        createdAt: normalizeDocTimestamp(data),
-      }),
+      (id, data) => {
+        const raw = data as unknown as FellowshipAccount;
+        const resolvedAvatar = resolveAccountAvatarUri(raw);
+        return {
+          ...raw,
+          id,
+          avatarUrl: resolvedAvatar || undefined,
+          createdAt: normalizeDocTimestamp(data),
+        };
+      },
       (items) => {
         const rawActive = filterActiveAccounts(items);
         if (rawActive.some((acc) => applyAccountBrandMigration(acc).changed)) {
@@ -209,7 +216,7 @@ export default function App() {
         if (savedId && !restored) {
           restored = true;
           const match = active.find((a) => a.id === savedId);
-          if (match) {
+          if (match && !isBlockedAccountStatus(match.status)) {
             const normalized =
               match.id === 'user-admin-01' || match.role === 'ADMINISTRATOR'
                 ? { ...match, fullName: 'Admin' }
@@ -218,6 +225,7 @@ export default function App() {
             setLanguage(normalizeLanguageCode(normalized.preferredLanguage));
           } else {
             saveAccountId(null);
+            setCurrentAccount(null);
           }
           setBootstrapping(false);
         } else if (!savedId && !restored) {
@@ -226,11 +234,16 @@ export default function App() {
         } else if (currentAccount) {
           const updated = active.find((a) => a.id === currentAccount.id);
           if (updated) {
-            setCurrentAccount(
-              updated.id === 'user-admin-01' || updated.role === 'ADMINISTRATOR'
-                ? { ...updated, fullName: 'Admin' }
-                : updated
-            );
+            if (isBlockedAccountStatus(updated.status)) {
+              saveAccountId(null);
+              setCurrentAccount(null);
+            } else {
+              setCurrentAccount(
+                updated.id === 'user-admin-01' || updated.role === 'ADMINISTRATOR'
+                  ? { ...updated, fullName: 'Admin' }
+                  : updated
+              );
+            }
           }
         }
       },

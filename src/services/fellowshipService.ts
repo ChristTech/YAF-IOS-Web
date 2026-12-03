@@ -40,6 +40,7 @@ import {
   getEventCategoryLabel,
   getProgrammeLimit,
   getProgrammeStartMillis,
+  isBlockedAccountStatus,
   isEventDatePassed,
   isForumPostExpired,
   isWithinFirestoreDocLimit,
@@ -506,8 +507,12 @@ export async function signInWithCredentials(
     throw new Error('No active fellowship account found matching that email or phone number.');
   }
 
-  if (match.status === 'DECLINED') {
-    throw new Error('This account request was declined by the Administrator.');
+  if (isBlockedAccountStatus(match.status)) {
+    throw new Error(
+      match.status === 'SUSPENDED'
+        ? 'This account has been suspended by the Administrator.'
+        : 'This account request was declined by the Administrator.'
+    );
   }
 
   const valid = await verifyPassword(password, match);
@@ -646,6 +651,14 @@ export async function signInWithGoogleAccount(): Promise<FellowshipAccount> {
 
   const match = existing.find((a) => a.email?.trim().toLowerCase() === email);
   if (match) {
+    if (isBlockedAccountStatus(match.status)) {
+      await firebaseSignOut(auth).catch(() => {});
+      throw new Error(
+        match.status === 'SUSPENDED'
+          ? 'This account has been suspended by the Administrator.'
+          : 'This account request was declined by the Administrator.'
+      );
+    }
     const baseNormalized =
       match.id === ADMIN_DOC_ID || match.role === 'ADMINISTRATOR'
         ? { ...match, fullName: 'Admin' }
@@ -802,8 +815,19 @@ export async function upgradeGuestToMember(account: FellowshipAccount): Promise<
 
 export async function setExecutiveAccountStatus(
   accountId: string,
-  status: 'APPROVED' | 'SUSPENDED' | 'DECLINED'
+  status: 'APPROVED' | 'SUSPENDED' | 'DECLINED',
+  memberName?: string
 ): Promise<void> {
+  const cleanName = (memberName || '').trim();
+  const message =
+    status === 'APPROVED'
+      ? cleanName
+        ? `${cleanName}, your Youth Executive registration has been approved by Admin.`
+        : 'Your Youth Executive registration has been approved by Admin.'
+      : cleanName
+      ? `${cleanName}, your Youth Executive registration was declined by Admin.`
+      : 'Your Youth Executive registration was declined by Admin.';
+
   try {
     await updateDoc(doc(db, COLLECTIONS.ACCOUNTS, accountId), {
       status,
@@ -812,7 +836,7 @@ export async function setExecutiveAccountStatus(
     await createNotification({
       dedupKey: `acc-status:${accountId}:${status}`,
       title: status === 'APPROVED' ? 'Executive Request Approved' : 'Executive Request Declined',
-      message: `Account ${accountId} status updated to ${status}.`,
+      message,
       type: 'APPROVAL',
       recipientUserId: accountId,
       targetRole: 'ALL',
@@ -3267,6 +3291,7 @@ export async function clearDatabasePreserveAdminOnly(): Promise<number> {
   let deletedCount = 0;
   const collectionsToClear = [
     COLLECTIONS.DAILY_SCRIPTURES,
+    COLLECTIONS.SERMON_AUDIO_CHUNKS,
     COLLECTIONS.PROGRAMMES,
     COLLECTIONS.QUIZ_SESSIONS,
     COLLECTIONS.GAME_QUIZZES,
@@ -3288,6 +3313,9 @@ export async function clearDatabasePreserveAdminOnly(): Promise<number> {
       handleFirestoreError(err, OperationType.DELETE, col, true);
     }
   }
+
+  // Also purge locally cached sermon audio blobs
+  await purgeAllAudioSermonBlobsExcept(null).catch(() => {});
 
   // Accounts: preserve user-admin-01 cleanly, delete/purge all others
   try {
@@ -3336,9 +3364,11 @@ export async function clearDatabasePreserveAdminOnly(): Promise<number> {
   writeLocalCache(COLLECTIONS.GIVING, []);
   writeLocalCache(COLLECTIONS.ATTENDANCE, []);
   writeLocalCache(COLLECTIONS.WEEKLY_REPORTS, []);
+  writeLocalCache(COLLECTIONS.AUDIT_LOGS, []);
   window.dispatchEvent(new CustomEvent(LOCAL_STORE_EVENT, { detail: COLLECTIONS.GIVING }));
   window.dispatchEvent(new CustomEvent(LOCAL_STORE_EVENT, { detail: COLLECTIONS.ATTENDANCE }));
   window.dispatchEvent(new CustomEvent(LOCAL_STORE_EVENT, { detail: COLLECTIONS.WEEKLY_REPORTS }));
+  window.dispatchEvent(new CustomEvent(LOCAL_STORE_EVENT, { detail: COLLECTIONS.AUDIT_LOGS }));
 
   return deletedCount;
 }

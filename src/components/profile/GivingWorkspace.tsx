@@ -1,10 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Check, Copy, HeartHandshake, Landmark, Plus, Wallet, X } from 'lucide-react';
 import { logAuditTrail, recordGivingEntry } from '../../services/fellowshipService';
 import {
   GIVING_CATEGORIES,
   PAYMENT_METHODS,
-  canManageFellowship,
+  canAccountManageFellowship,
+  doesGivingRecordBelongToAccount,
   formatActionErrorMessage,
   formatGivingDate,
   formatNGNDecimal,
@@ -32,7 +33,7 @@ export const GivingWorkspace: React.FC<GivingWorkspaceProps> = ({
   givingRecords,
   onToast,
 }) => {
-  const isLeadership = canManageFellowship(account.role);
+  const isLeadership = canAccountManageFellowship(account);
   const displayName = getDisplayNameForAccount(account);
 
   const [viewMode, setViewMode] = useState<'mine' | 'all'>('mine');
@@ -46,10 +47,25 @@ export const GivingWorkspace: React.FC<GivingWorkspaceProps> = ({
   const [isFaithPledge, setIsFaithPledge] = useState(false);
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isLeadership && viewMode === 'all') {
+      setViewMode('mine');
+    }
+  }, [isLeadership, viewMode]);
+
+  const accountIds = useMemo(
+    () =>
+      [account.id, account.userId].filter(
+        (v): v is string => typeof v === 'string' && v.trim().length > 0
+      ),
+    [account.id, account.userId]
+  );
 
   const userTotalGiving = useMemo(
-    () => sumCompletedGiving(givingRecords, account.id),
-    [givingRecords, account.id]
+    () => sumCompletedGiving(givingRecords, accountIds),
+    [givingRecords, accountIds]
   );
 
   const fellowshipTotalGiving = useMemo(
@@ -62,25 +78,56 @@ export const GivingWorkspace: React.FC<GivingWorkspaceProps> = ({
     if (isLeadership && viewMode === 'all') {
       return sorted;
     }
-    return sorted.filter((g) => g.userId === account.id);
-  }, [givingRecords, isLeadership, viewMode, account.id]);
+    return sorted.filter((g) => doesGivingRecordBelongToAccount(g, account));
+  }, [givingRecords, isLeadership, viewMode, account]);
 
   const handleCopyAccount = async () => {
+    const acctNumber = '8135711999';
+    let copied = false;
     try {
-      await navigator.clipboard.writeText('8135711999');
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(acctNumber);
+        copied = true;
+      }
     } catch {
-      // clipboard fallback
+      copied = false;
     }
-    setCopiedAcct(true);
-    onToast('Account number 8135711999 copied to clipboard');
-    setTimeout(() => setCopiedAcct(false), 2000);
+
+    if (!copied && typeof document !== 'undefined') {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = acctNumber;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        copied = false;
+      }
+    }
+
+    if (copied) {
+      setCopiedAcct(true);
+      onToast(`Account number ${acctNumber} copied to clipboard`);
+      window.setTimeout(() => setCopiedAcct(false), 2000);
+    } else {
+      onToast(`Unable to auto-copy. Please copy ${acctNumber} manually.`);
+    }
   };
 
   const handleSubmitGiving = async (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
     const numericAmount = Number(amountInput);
     if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
-      onToast('Please enter a valid amount.');
+      setFormError('Please enter a valid amount greater than ₦0.');
+      return;
+    }
+    if (numericAmount > 1_000_000_000) {
+      setFormError('Please enter a realistic contribution amount.');
       return;
     }
     setSubmitting(true);
@@ -113,10 +160,11 @@ export const GivingWorkspace: React.FC<GivingWorkspaceProps> = ({
       setAmountInput('');
       setNotes('');
       setIsFaithPledge(false);
+      setFormError(null);
       setShowDialog(false);
       onToast(`Financial entry recorded (Ref: ${refCode})`);
     } catch (err) {
-      onToast(formatActionErrorMessage(err, 'Unable to record financial entry.'));
+      setFormError(formatActionErrorMessage(err, 'Unable to record financial entry.'));
     } finally {
       setSubmitting(false);
     }
@@ -311,7 +359,10 @@ export const GivingWorkspace: React.FC<GivingWorkspaceProps> = ({
       <button
         type="button"
         aria-label="Give / Pledge"
-        onClick={() => setShowDialog(true)}
+        onClick={() => {
+          setFormError(null);
+          setShowDialog(true);
+        }}
         className="fixed bottom-20 right-4 sm:right-6 z-30 h-14 px-5 rounded-2xl bg-[#E11D48] hover:bg-[#9F1239] text-white shadow-xl flex items-center gap-2 font-bold text-sm"
       >
         <Plus className="w-5 h-5" />
@@ -337,12 +388,24 @@ export const GivingWorkspace: React.FC<GivingWorkspaceProps> = ({
               <button
                 type="button"
                 aria-label="Close giving dialog"
-                onClick={() => setShowDialog(false)}
+                onClick={() => {
+                  setFormError(null);
+                  setShowDialog(false);
+                }}
                 className="p-2 text-[#64748B] hover:text-[#0F172A] dark:hover:text-white"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            {formError && (
+              <div
+                role="alert"
+                className="rounded-xl bg-[#FFF1F2] dark:bg-[#9F1239]/25 border border-[#E11D48]/40 px-3 py-2 text-xs font-semibold text-[#9F1239] dark:text-[#FECDD3]"
+              >
+                {formError}
+              </div>
+            )}
 
             <div>
               <label htmlFor="giving-amount" className="block text-xs font-semibold mb-1">
@@ -351,9 +414,14 @@ export const GivingWorkspace: React.FC<GivingWorkspaceProps> = ({
               <input
                 id="giving-amount"
                 type="number"
+                min="1"
+                max="1000000000"
                 step="0.01"
                 value={amountInput}
-                onChange={(e) => setAmountInput(e.target.value)}
+                onChange={(e) => {
+                  setAmountInput(e.target.value);
+                  if (formError) setFormError(null);
+                }}
                 placeholder="e.g. 5000"
                 className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#F8FAFC] dark:bg-[#1F2937] border border-[#E2E8F0] dark:border-[#374151] text-sm font-mono"
               />
